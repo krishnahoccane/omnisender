@@ -6,16 +6,68 @@ export function buildLaravelBlueprint(companyName = 'RelayDesk'): LaravelSourceF
       path: 'README.md',
       category: 'Architecture',
       language: 'markdown',
-      description: 'Complete folder structure and zero-CLI shared hosting deployment instructions.',
+      description: 'Complete folder structure and step-by-step zero-CLI installation & deployment guide.',
       content: `# ${companyName} — Laravel 11+ Bulk WhatsApp & Email Campaign Platform
 
-## Zero-CLI Deployment Flow
-1. Pull repository from Git (with pre-bundled \`vendor/\` and compiled \`public/build/\` CSS/JS assets committed).
-2. Point your domain document root to \`public/\`.
-3. Open \`https://your-domain.com/install\` in a browser.
+## Server Requirements
+- **PHP** 8.2+
+- Required extensions: \`pdo\`, \`pdo_mysql\`, \`mbstring\`, \`openssl\`, \`tokenizer\`, \`xml\`, \`ctype\`, \`json\`, \`curl\`, \`fileinfo\`, \`zip\`
+- **MySQL 8.0+** or **MariaDB 10.6+**
+- **Redis** (optional — can be skipped in Step 3 to use Database queue/cache drivers)
+
+## Zero-CLI Installation (Shared Hosting / cPanel / VPS)
+
+1. **Pull repository from Git**  
+   Commit/pre-bundle the \`vendor/\` directory and compiled \`public/build/\` assets (Tailwind CSS + Alpine.js/Livewire) so neither \`composer install\` nor \`npm run build\` is needed on the server.
+2. **Point your domain document root to \`public/\`**
+   - **cPanel:** Domains → set Document Root to \`/home/<user>/<app-folder>/public\`.
+   - **Nginx:** \`root /var/www/<app-folder>/public;\` with \`try_files $uri $uri/ /index.php?$query_string;\`.
+   - **Apache:** Enable \`mod_rewrite\` and keep \`public/.htaccess\`.
+3. **Set writable directory permissions**
+   \`\`\`bash
+   chmod -R 775 storage bootstrap/cache
+   chown -R www-data:www-data storage bootstrap/cache   # VPS only
+   \`\`\`
+4. **Create an empty MySQL database & user** with full privileges.
+5. **Open \`https://your-domain.com/install\` in a browser**
    - \`public/index.php\` automatically copies \`.env.example\` → \`.env\` if missing.
    - Generates a cryptographically secure \`APP_KEY\` via \`random_bytes(32)\`.
-   - Redirects all traffic to \`/install\` until \`storage/installed\` lockfile is created at Step 6.
+   - \`EnsureInstalled\` redirects all traffic to \`/install\` until \`storage/installed\` is written at Step 6.
+6. **Complete the 6-Step Wizard**
+   1. **Prerequisites:** Verifies PHP >= 8.2, required extensions, and writable folders.
+   2. **Database:** Tests connection, writes \`.env\`, runs \`migrate --force\`, and seeds settings + 8 email providers.
+   3. **Redis (Optional):** Tests Redis or click **Skip Redis (Use Database Queue/Cache)**.
+   4. **SMTP:** Configures outbound mail and sends a test email.
+   5. **Super Admin:** Creates Full Name, Email, and Password *(no Company Name field here)*.
+   6. **Company Info & Appearance:** Sets Company Name, Logo, Tagline, Support Email, Website URL, Timezone, Theme, Login Layout, and Navigation Style, then writes \`storage/installed\` and redirects to \`/login\`.
+
+## Queue Worker & Cron Setup
+
+- **Shared Hosting (cPanel Cron — no Supervisor required):**
+  \`\`\`cron
+  * * * * * php /home/<user>/<app-folder>/artisan schedule:run >> /dev/null 2>&1
+  \`\`\`
+- **VPS (Supervisor — high volume):**
+  \`\`\`ini
+  [program:campaign-worker]
+  command=php /var/www/<app-folder>/artisan queue:work --sleep=3 --tries=3 --timeout=90
+  autostart=true
+  autorestart=true
+  numprocs=2
+  user=www-data
+  redirect_stderr=true
+  stdout_logfile=/var/www/<app-folder>/storage/logs/worker.log
+  \`\`\`
+
+## Provider Setup (Settings)
+- **WhatsApp (Webglit API):** Set endpoint \`https://api.webglit.com/api/create-message\`, \`appkey\`, and \`authkey\`. Multipart \`form-data\` sends \`appkey\`, \`authkey\`, \`to\`, \`message\`, and optional \`file\` with preserved extension.
+- **Email (8 Pre-Seeded Providers, Single Active):** SMTP, Microsoft Graph (OAuth2 + inline CID images), Mailgun, Amazon SES, Postmark, Brevo, Resend, and SendGrid. Activating one automatically deactivates all others inside a DB transaction.
+
+## Troubleshooting
+- **Stuck on \`/install\`:** Verify \`storage/installed\` exists and \`storage/\` is writable.
+- **Campaigns stay \`queued\`:** Ensure the cron job or Supervisor worker is running.
+- **Re-run installer:** Delete \`storage/installed\` (development/staging only).
+- **Reset forgotten permissions:** Re-run \`chmod -R 775 storage bootstrap/cache\`.
 
 ## Folder Structure
 \`\`\`text
