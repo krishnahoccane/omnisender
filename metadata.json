@@ -1,0 +1,6 @@
+{
+  "name": "RelayDesk",
+  "description": "Self-hosted bulk WhatsApp and Email marketing campaign platform with zero-CLI web installer, dynamic theming, multi-provider email routing, queue-based line-by-line tracking, resend controls, and audit logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
