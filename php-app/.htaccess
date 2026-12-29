@@ -1,0 +1,21 @@
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Block direct access to internal PHP directories & storage
+    RewriteRule ^(core|services|controllers|views|storage)(/|$) - [F,L,NC]
+
+    # Serve existing static assets from public/
+    RewriteCond %{REQUEST_URI} !^/public/
+    RewriteCond %{DOCUMENT_ROOT}/public%{REQUEST_URI} -f
+    RewriteRule ^(.*)$ public/$1 [L]
+
+    # Forward all other requests to public/index.php
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ public/index.php [L]
+</IfModule>
+
+<FilesMatch "\.(lock|sqlite|log|env)$">
+    Order allow,deny
+    Deny from all
+</FilesMatch>
