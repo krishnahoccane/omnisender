@@ -31,7 +31,13 @@ if (file_exists($maintenance = $basePath.'/storage/framework/maintenance.php')) 
     require $maintenance;
 }
 
-require $basePath.'/vendor/autoload.php';
+$autoloadPath = $basePath.'/vendor/autoload.php';
+if (! file_exists($autoloadPath)) {
+    require __DIR__.'/bootstrap-composer.php';
+    exit;
+}
+
+require $autoloadPath;
 
 (require_once $basePath.'/bootstrap/app.php')
     ->handleRequest(Request::capture());
