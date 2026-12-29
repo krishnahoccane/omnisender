@@ -236,11 +236,3 @@ export interface PublicBootstrapState {
   company: CompanySettings;
   appearance: AppearanceSettings;
 }
-
-export interface LaravelSourceFile {
-  path: string;
-  category: string;
-  language: string;
-  description: string;
-  content: string;
-}

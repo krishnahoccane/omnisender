@@ -39,12 +39,11 @@ export function buildOpenApiSpec(options: { companyName?: string; serverUrl?: st
       title: `${companyName} API`,
       version: '1.0.0',
       description:
-        'Production REST API for bulk WhatsApp (Webglit multipart) and Email (8-provider single-active routing) campaigns, 6-step zero-CLI installation, contact lists & CSV imports, queue-based line-by-line tracking, team RBAC, activity audit logs, and Laravel 11+ blueprint export.\n\n**Authentication:** Call `POST /api/auth/login` to obtain a Bearer session token, then click **Authorize** and paste the token.',
+        'Production REST API for bulk WhatsApp (Webglit multipart) and Email (8-provider single-active routing) campaigns, contact lists & CSV imports, queue-based line-by-line tracking, team RBAC, and activity audit logs.\n\n**Authentication:** Call `POST /api/auth/login` to obtain a Bearer session token, then click **Authorize** and paste the token.',
     },
     servers,
     tags: [
       { name: 'System', description: 'Health check, bootstrap status, and server diagnostics' },
-      { name: 'Installer', description: '6-step zero-CLI web installer (locked once installation completes)' },
       { name: 'Auth', description: 'Session sign-in, sign-out, and current user profile' },
       { name: 'Dashboard', description: 'Aggregated KPIs, active providers, recent campaigns & activity' },
       { name: 'Users', description: 'Team & Super Admin RBAC management' },
@@ -53,7 +52,6 @@ export function buildOpenApiSpec(options: { companyName?: string; serverUrl?: st
       { name: 'Contacts', description: 'Contact lists, manual contact CRUD, and CSV bulk import' },
       { name: 'Campaigns', description: 'Campaign creation, lifecycle controls, queue tracker, CSV export & resend' },
       { name: 'Activity Logs', description: 'Immutable audit log filtering and CSV export' },
-      { name: 'Laravel Blueprint', description: 'Browse and download the Laravel 11+ (PHP 8.2+) blueprint ZIP' },
     ],
     components: {
       securitySchemes: {
@@ -193,7 +191,7 @@ export function buildOpenApiSpec(options: { companyName?: string; serverUrl?: st
             id: { type: 'integer', example: 1 },
             slug: {
               type: 'string',
-              enum: ['smtp', 'outlook_graph', 'mailgun', 'amazon_ses', 'postmark', 'brevo', 'resend', 'sendgrid'],
+              enum: ['smtp', 'microsoft_graph', 'mailgun', 'amazon_ses', 'postmark', 'brevo', 'resend', 'sendgrid'],
             },
             name: { type: 'string', example: 'SMTP (Custom / Generic)' },
             description: { type: 'string' },
@@ -393,205 +391,6 @@ export function buildOpenApiSpec(options: { companyName?: string; serverUrl?: st
           summary: 'OpenAPI 3.0.3 JSON specification',
           responses: {
             '200': { description: 'OpenAPI JSON document' },
-          },
-        },
-      },
-
-      // --- INSTALLER ---
-      '/api/install/prerequisites': {
-        get: {
-          tags: ['Installer'],
-          summary: 'Step 1 — System prerequisites check',
-          responses: {
-            '200': {
-              description: 'Prerequisites report',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      allPassed: { type: 'boolean' },
-                      checks: {
-                        type: 'array',
-                        items: {
-                          type: 'object',
-                          properties: {
-                            id: { type: 'string' },
-                            label: { type: 'string' },
-                            detail: { type: 'string' },
-                            passed: { type: 'boolean' },
-                          },
-                        },
-                      },
-                      envAutoCreated: { type: 'boolean' },
-                      appKeyGenerated: { type: 'boolean' },
-                    },
-                  },
-                },
-              },
-            },
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/database/test': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 2 — Test database connectivity',
-          requestBody: jsonBody(
-            {
-              type: 'object',
-              properties: {
-                driver: { type: 'string', enum: ['sqlite', 'builtin', 'mysql'] },
-                host: { type: 'string', example: '127.0.0.1' },
-                port: { type: 'string', example: '3306' },
-              },
-            },
-          ),
-          responses: {
-            '200': { description: 'Connection test result' },
-            '400': errorResponse('Invalid port'),
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/database': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 2 — Save database config & run migrations',
-          requestBody: jsonBody({
-            type: 'object',
-            properties: {
-              driver: { type: 'string', enum: ['sqlite', 'builtin', 'mysql'] },
-              host: { type: 'string' },
-              port: { type: 'string' },
-              database: { type: 'string' },
-              username: { type: 'string' },
-              password: { type: 'string' },
-            },
-          }),
-          responses: {
-            '200': { description: 'Database configured and seeded' },
-            '400': errorResponse('Validation failed'),
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/redis/test': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 3 — Test Redis TCP connectivity',
-          requestBody: jsonBody({
-            type: 'object',
-            properties: {
-              host: { type: 'string', example: '127.0.0.1' },
-              port: { type: 'string', example: '6379' },
-            },
-          }),
-          responses: {
-            '200': { description: 'Redis test result' },
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/redis': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 3 — Save Redis config or skip to database queue/cache',
-          requestBody: jsonBody({
-            type: 'object',
-            properties: {
-              skipRedis: { type: 'boolean' },
-              host: { type: 'string' },
-              port: { type: 'string' },
-              password: { type: 'string' },
-              database: { type: 'string' },
-            },
-          }),
-          responses: {
-            '200': { description: 'Queue & cache drivers saved' },
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/smtp/test': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 4 — Send SMTP verification test email',
-          requestBody: jsonBody({
-            type: 'object',
-            required: ['host', 'testEmail'],
-            properties: {
-              host: { type: 'string' },
-              port: { type: 'string', example: '587' },
-              encryption: { type: 'string', enum: ['tls', 'ssl', 'none'] },
-              username: { type: 'string' },
-              password: { type: 'string' },
-              fromAddress: { type: 'string', format: 'email' },
-              fromName: { type: 'string' },
-              testEmail: { type: 'string', format: 'email' },
-            },
-          }),
-          responses: {
-            '200': { description: 'SMTP verification succeeded' },
-            '400': errorResponse('SMTP verification failed'),
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/smtp': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 4 — Save SMTP credentials or defer to Sandbox',
-          requestBody: jsonBody({
-            type: 'object',
-            properties: {
-              skipSmtp: { type: 'boolean' },
-              host: { type: 'string' },
-              port: { type: 'string' },
-              encryption: { type: 'string' },
-              username: { type: 'string' },
-              password: { type: 'string' },
-              fromAddress: { type: 'string' },
-              fromName: { type: 'string' },
-            },
-          }),
-          responses: {
-            '200': { description: 'SMTP step completed' },
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/admin': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 5 — Create or update Super Admin account',
-          requestBody: jsonBody({
-            type: 'object',
-            required: ['name', 'email', 'password', 'confirmPassword'],
-            properties: {
-              name: { type: 'string', minLength: 2, example: 'Alex Rivera' },
-              email: { type: 'string', format: 'email', example: 'admin@example.com' },
-              password: { type: 'string', minLength: 8 },
-              confirmPassword: { type: 'string', minLength: 8 },
-            },
-          }),
-          responses: {
-            '200': { description: 'Super Admin saved' },
-            '400': errorResponse('Validation error'),
-            '403': errorResponse('Installer is locked'),
-          },
-        },
-      },
-      '/api/install/finish': {
-        post: {
-          tags: ['Installer'],
-          summary: 'Step 6 — Save Company Info & Appearance and lock installer',
-          requestBody: jsonBody({ $ref: '#/components/schemas/AppearanceUpdateRequest' }),
-          responses: {
-            '200': { description: 'Installation complete and locked' },
-            '400': errorResponse('Missing Super Admin or invalid payload'),
-            '403': errorResponse('Installer is locked'),
           },
         },
       },
@@ -1492,55 +1291,6 @@ export function buildOpenApiSpec(options: { companyName?: string; serverUrl?: st
             '200': {
               description: 'CSV export',
               content: { 'text/csv': { schema: { type: 'string' } } },
-            },
-          },
-        },
-      },
-
-      // --- LARAVEL BLUEPRINT ---
-      '/api/laravel/files': {
-        get: {
-          tags: ['Laravel Blueprint'],
-          security: bearer,
-          summary: 'List generated Laravel 11+ blueprint source files',
-          responses: {
-            '200': {
-              description: 'Array of blueprint files',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      files: {
-                        type: 'array',
-                        items: {
-                          type: 'object',
-                          properties: {
-                            path: { type: 'string' },
-                            category: { type: 'string' },
-                            language: { type: 'string' },
-                            description: { type: 'string' },
-                            content: { type: 'string' },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-      '/api/laravel/zip': {
-        get: {
-          tags: ['Laravel Blueprint'],
-          security: bearer,
-          summary: 'Download complete Laravel 11+ blueprint as a .zip archive',
-          responses: {
-            '200': {
-              description: 'ZIP archive stream',
-              content: { 'application/zip': { schema: { type: 'string', format: 'binary' } } },
             },
           },
         },

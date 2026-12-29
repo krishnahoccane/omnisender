@@ -11,7 +11,6 @@ import { CampaignsView } from './components/CampaignsView.tsx';
 import { ContactsView } from './components/ContactsView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { InstallerWizard } from './components/InstallerWizard.tsx';
-import { LaravelSourceView } from './components/LaravelSourceView.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { apiRequest, setAuthToken } from './lib/api.ts';
@@ -183,8 +182,6 @@ export default function App() {
       )}
 
       {route === 'activity-logs' && <ActivityLogsView />}
-
-      {route === 'laravel-source' && <LaravelSourceView companyName={company.companyName} />}
     </AppShell>
   );
 }

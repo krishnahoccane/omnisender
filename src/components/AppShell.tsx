@@ -2,7 +2,6 @@ import { useState, type ReactNode } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
-  Code2,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -24,8 +23,7 @@ export type AppRoute =
   | 'campaigns'
   | 'contacts'
   | 'settings'
-  | 'activity-logs'
-  | 'laravel-source';
+  | 'activity-logs';
 
 interface AppShellProps {
   route: AppRoute;
@@ -43,7 +41,6 @@ const NAV_ITEMS: Array<{ id: AppRoute; label: string; icon: typeof LayoutDashboa
   { id: 'contacts', label: 'Contacts', icon: Users },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'activity-logs', label: 'Activity Log', icon: ScrollText },
-  { id: 'laravel-source', label: 'Laravel Code', icon: Code2 },
 ];
 
 export function AppShell({

@@ -9,7 +9,6 @@ Includes:
 - **AES-256-GCM encryption at rest** for provider secrets, `scrypt` password hashing, and SHA-256 hashed persistent Bearer sessions
 - **Security hardening**: Helmet headers, express-rate-limit, strict Zod validation on API routes, safe upload serving (`nosniff` + extension allowlist + path confinement), CSV formula-injection neutralization, and SSRF protection
 - **Dynamic theming & branding**, merge-tag campaign composers with live Row 1 previews & inline CID images, Team/Users RBAC management, System & Security health panel, and immutable activity audit logs
-- **Downloadable Laravel 11+ (PHP 8.2+) blueprint ZIP** under the **Laravel Code** tab
 
 ---
 
@@ -101,7 +100,7 @@ Also back up the `uploads/` directory if you keep campaign attachments or logos.
 ## First-Run Setup (6-Step Web Installer)
 On first boot, the app guides you through `/install` until completion locks `data/installed`:
 1. **System Prerequisites** — Verifies Node runtime, SQLite WAL engine, crypto, security headers, Zod validation, and writable `data/` + `uploads/` folders.
-2. **Database Connection** — Select **SQLite (WAL Mode — Production Ready)** or store MySQL parameters for the Laravel blueprint export.
+2. **Database Connection** — Verify and initialize the embedded **SQLite (WAL Mode)** database (runs schema migrations and seeds the 8 email providers + Webglit WhatsApp provider).
 3. **Redis Configuration (Optional)** — Test Redis or click **Skip Redis (Use Database Queue/Cache)**.
 4. **SMTP Credentials** — Verify and save SMTP settings, or defer to Sandbox mode.
 5. **Create Super Admin Account** — Full Name, Email, and Password (min 8 chars).
@@ -130,7 +129,7 @@ To test protected endpoints in Swagger UI:
 - **Contacts:** `GET/POST /api/contact-lists`, `DELETE /api/contact-lists/:id`, contacts CRUD, `POST /api/contact-lists/:id/import-csv`
 - **Campaigns:** `GET/POST /api/campaigns`, `GET/DELETE /api/campaigns/:id`, `GET /api/campaigns/:id/export-csv`, `start`, `pause`, `resume`, `stop`, `retry-failed`, `POST /api/campaign-recipients/:id/resend`
 - **Activity Logs:** `GET /api/activity-logs` (supports `limit`, filters), `GET /api/activity-logs/export-csv`
-- **Uploads & Blueprint:** `POST /api/uploads`, `POST /api/branding/logo`, `GET /uploads/:filename`, `GET /api/laravel/{files,zip}`
+- **Uploads:** `POST /api/uploads`, `POST /api/branding/logo`, `GET /uploads/:filename`
 
 ---
 
@@ -149,8 +148,7 @@ To test protected endpoints in Swagger UI:
 │   ├── store.ts                    # Parameterized SQLite repository & CSV injection sanitizer
 │   ├── dispatchers.ts              # Webglit multipart, 8 email providers (SES v2 SDK), CID & SSRF guards
 │   ├── queueWorker.ts              # Atomic BEGIN IMMEDIATE leasing, backoff retries, crash recovery
-│   ├── openapi.ts                  # Complete OpenAPI 3.0.3 specification
-│   └── laravelBlueprint.ts         # Laravel 11+ file generator & ZIP exporter
+│   └── openapi.ts                  # Complete OpenAPI 3.0.3 specification
 ├── src/
 │   ├── shared/types.ts             # Shared TypeScript interfaces
 │   ├── lib/                        # API client (in-memory Bearer token), themes, merge-tag helpers

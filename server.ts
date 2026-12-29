@@ -4,9 +4,8 @@ import net from 'node:net';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import helmet from 'helmet';
-import JSZip from 'jszip';
 import nodemailer from 'nodemailer';
 import swaggerUi from 'swagger-ui-express';
 import { createServer as createViteServer } from 'vite';
@@ -20,7 +19,6 @@ import type {
 import { encryptSecret } from './server/crypto.ts';
 import { UPLOADS_DIR, closeSqlite, getSqlite } from './server/db.ts';
 import { dispatchEmail, dispatchWebglitWhatsApp, validateExternalUrl } from './server/dispatchers.ts';
-import { buildLaravelBlueprint } from './server/laravelBlueprint.ts';
 import { buildOpenApiSpec } from './server/openapi.ts';
 import {
   dispatchSingleRecipient,
@@ -402,7 +400,13 @@ async function startServer(): Promise<void> {
   const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.disable('x-powered-by');
-  if (process.env.TRUST_PROXY === '1' || isProd) {
+  const trustProxyRaw = process.env.TRUST_PROXY?.trim();
+  if (trustProxyRaw === '0' || trustProxyRaw === 'false') {
+    app.set('trust proxy', false);
+  } else if (trustProxyRaw && /^\d+$/.test(trustProxyRaw)) {
+    app.set('trust proxy', Number(trustProxyRaw));
+  } else {
+    // Cloud Run / Nginx / AI Studio preview sit behind a reverse proxy setting X-Forwarded-For & Forwarded.
     app.set('trust proxy', 1);
   }
 
@@ -415,11 +419,39 @@ async function startServer(): Promise<void> {
   );
   app.use(express.json({ limit: '16mb' }));
 
+  const extractForwardedForIp = (req: Request): string | null => {
+    const raw = req.headers.forwarded;
+    const header = Array.isArray(raw) ? raw.join(', ') : raw;
+    if (!header) return null;
+    const matches = header.match(/for=(?:"([^"]+)"|([^;,\s]+))/gi);
+    if (!matches || matches.length === 0) return null;
+    // Use the last hop added by the trusted reverse proxy to avoid spoofed left-most values.
+    const last = matches[matches.length - 1] ?? '';
+    let value = last.replace(/^for=/i, '').replace(/^"|"$/g, '').trim();
+    if (value.startsWith('[')) {
+      const endBracket = value.indexOf(']');
+      if (endBracket > 1) value = value.slice(1, endBracket);
+    } else if (value.includes(':') && value.indexOf(':') === value.lastIndexOf(':')) {
+      value = value.slice(0, value.lastIndexOf(':'));
+    }
+    return net.isIP(value) ? value : null;
+  };
+
+  const rateLimitKey = (req: Request): string => {
+    const ip =
+      req.ip ||
+      extractForwardedForIp(req) ||
+      req.socket.remoteAddress ||
+      '127.0.0.1';
+    return ipKeyGenerator(ip);
+  };
+
   const generalApiLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 300,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: rateLimitKey,
     skip: (req) => req.path === '/docs.json' || req.path === '/docs' || req.path.startsWith('/docs/'),
     message: { error: 'Too many requests. Please slow down.' },
   });
@@ -429,6 +461,7 @@ async function startServer(): Promise<void> {
     max: 20,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: rateLimitKey,
     message: { error: 'Too many sign-in attempts. Try again in 15 minutes.' },
   });
 
@@ -437,6 +470,7 @@ async function startServer(): Promise<void> {
     max: 80,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: rateLimitKey,
     message: { error: 'Too many installer requests. Please wait and retry.' },
   });
 
@@ -1735,25 +1769,6 @@ async function startServer(): Promise<void> {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="activity-logs.csv"');
     res.send(lines.join('\n'));
-  });
-
-  // --- LARAVEL 11+ BLUEPRINT EXPORTER ---
-  app.get('/api/laravel/files', requireAuth, (_req: AuthedRequest, res: Response) => {
-    res.json({ files: buildLaravelBlueprint(getCompanySettings().companyName) });
-  });
-
-  app.get('/api/laravel/zip', requireAuth, async (_req: AuthedRequest, res: Response) => {
-    const company = getCompanySettings();
-    const files = buildLaravelBlueprint(company.companyName);
-    const zip = new JSZip();
-    for (const file of files) {
-      zip.file(file.path, file.content);
-    }
-    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
-    const slug = company.companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'relaydesk';
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${slug}-laravel11-blueprint.zip"`);
-    res.send(buffer);
   });
 
   // API 404 handler (never swallow unknown /api routes into SPA index.html)

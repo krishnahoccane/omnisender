@@ -59,13 +59,8 @@ export function InstallerWizard({
   const [allPassed, setAllPassed] = useState(false);
   const [loadingPrereqs, setLoadingPrereqs] = useState(true);
 
-  // Step 2: Database
-  const [dbDriver, setDbDriver] = useState<'builtin' | 'mysql'>('builtin');
-  const [dbHost, setDbHost] = useState('127.0.0.1');
-  const [dbPort, setDbPort] = useState('3306');
-  const [dbName, setDbName] = useState('relaydesk');
-  const [dbUsername, setDbUsername] = useState('root');
-  const [dbPassword, setDbPassword] = useState('');
+  // Step 2: Database (SQLite WAL)
+  const dbDriver = 'builtin';
 
   // Step 3: Redis
   const [redisHost, setRedisHost] = useState('127.0.0.1');
@@ -131,7 +126,7 @@ export function InstallerWizard({
     try {
       const res = await apiRequest<{ ok: boolean; message: string }>('/api/install/database/test', {
         method: 'POST',
-        body: JSON.stringify({ driver: dbDriver, host: dbHost, port: dbPort }),
+        body: JSON.stringify({ driver: dbDriver }),
       });
       if (res.ok) setNotice(res.message);
       else setError(res.message);
@@ -148,14 +143,7 @@ export function InstallerWizard({
     try {
       const res = await apiRequest<{ ok: boolean; message: string }>('/api/install/database', {
         method: 'POST',
-        body: JSON.stringify({
-          driver: dbDriver,
-          host: dbHost,
-          port: dbPort,
-          database: dbName,
-          username: dbUsername,
-          password: dbPassword,
-        }),
+        body: JSON.stringify({ driver: dbDriver }),
       });
       setNotice(res.message);
       setStep(3);
@@ -481,68 +469,23 @@ export function InstallerWizard({
                 Step 2 — Database Connection
               </h2>
               <p className="text-sm mt-1 mb-5" style={{ color: 'var(--text-secondary)' }}>
-                Use the embedded SQLite (WAL) database for self-contained production deployment or store MySQL credentials for the Laravel blueprint.
+                Initialize and verify the embedded SQLite (WAL) database used for users, encrypted provider keys, contacts, campaigns, queue jobs, and audit logs.
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5">
-                <button
-                  type="button"
-                  onClick={() => setDbDriver('builtin')}
-                  className="p-4 rounded-lg text-left cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: dbDriver === 'builtin' ? '1.5px solid var(--accent)' : '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                    SQLite (WAL Mode — Production Ready)
-                  </p>
-                  <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    ACID transactional SQL database with encrypted secrets, persistent sessions, and indexed queue polling.
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDbDriver('mysql')}
-                  className="p-4 rounded-lg text-left cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    border: dbDriver === 'mysql' ? '1.5px solid var(--accent)' : '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                    MySQL / MariaDB (Laravel Target)
-                  </p>
-                  <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    Stores host, port, database, and credentials to run migrations and seeders.
-                  </p>
-                </button>
+              <div
+                className="p-5 rounded-lg mb-5"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  border: '1.5px solid var(--accent)',
+                }}
+              >
+                <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+                  SQLite (WAL Mode — Single-Server Production Engine)
+                </p>
+                <p className="text-xs mt-1.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  ACID transactional SQL database stored at <span className="font-mono">data/relaydesk.sqlite</span> with write-ahead logging, foreign keys, schema migrations, encrypted secrets, persistent hashed sessions, and indexed queue polling.
+                </p>
               </div>
-
-              {dbDriver === 'mysql' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>DB Host</label>
-                    <input className="input-field w-full rounded-lg px-3.5 py-2 text-sm font-mono" value={dbHost} onChange={(e) => setDbHost(e.target.value)} />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>DB Port</label>
-                    <input className="input-field w-full rounded-lg px-3.5 py-2 text-sm font-mono" value={dbPort} onChange={(e) => setDbPort(e.target.value)} />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Database Name</label>
-                    <input className="input-field w-full rounded-lg px-3.5 py-2 text-sm font-mono" value={dbName} onChange={(e) => setDbName(e.target.value)} />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Username</label>
-                    <input className="input-field w-full rounded-lg px-3.5 py-2 text-sm font-mono" value={dbUsername} onChange={(e) => setDbUsername(e.target.value)} />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Password</label>
-                    <input type="password" className="input-field w-full rounded-lg px-3.5 py-2 text-sm" value={dbPassword} onChange={(e) => setDbPassword(e.target.value)} placeholder="Leave empty if local root has no password" />
-                  </div>
-                </div>
-              )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <button type="button" onClick={() => setStep(1)} className="btn-secondary rounded-lg px-4 py-2 text-sm font-medium inline-flex items-center gap-2 cursor-pointer">
