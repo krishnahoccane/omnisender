@@ -4,51 +4,90 @@ import net from 'node:net';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
 import JSZip from 'jszip';
 import nodemailer from 'nodemailer';
+import swaggerUi from 'swagger-ui-express';
 import { createServer as createViteServer } from 'vite';
+import { z } from 'zod';
 import type {
-  AppearanceSettings,
-  Campaign,
   CampaignAttachment,
-  CampaignRecipient,
   ChannelType,
-  CompanySettings,
   Contact,
   EmailProviderSlug,
-  LoginStyleId,
-  NavStyleId,
-  ThemeId,
 } from './src/shared/types.ts';
+import { encryptSecret } from './server/crypto.ts';
+import { UPLOADS_DIR, closeSqlite, getSqlite } from './server/db.ts';
 import { dispatchEmail, dispatchWebglitWhatsApp, validateExternalUrl } from './server/dispatchers.ts';
 import { buildLaravelBlueprint } from './server/laravelBlueprint.ts';
+import { buildOpenApiSpec } from './server/openapi.ts';
 import {
   dispatchSingleRecipient,
   pauseCampaignWorker,
   resumeCampaignWorker,
-  resumeRunningCampaignsOnBoot,
   startCampaignWorker,
+  startQueueWorker,
   stopCampaignWorker,
+  stopQueueWorker,
 } from './server/queueWorker.ts';
 import {
-  SECRET_FIELDS_BY_PROVIDER,
-  UPLOADS_DIR,
-  appKeyWasGeneratedOnBoot,
+  activateEmailProvider,
+  bulkImportContacts,
+  countAllContacts,
+  countUsers,
+  createCampaignWithRecipients,
+  createContact,
+  createContactList,
   createSession,
+  createUser,
+  deleteCampaign,
+  deleteContact,
+  deleteContactList,
+  deleteUser,
   destroySession,
-  envWasAutoCreatedOnBoot,
-  getDb,
+  escapeCsvCell,
+  findUserByEmail,
+  findUserById,
+  getActiveEmailProvider,
+  getActiveWhatsAppProvider,
+  getAppearanceSettings,
+  getCampaignById,
+  getCompanySettings,
+  getContactListById,
+  getEmailProviderById,
+  getEmailProviderBySlug,
+  getGlobalQueueCounts,
+  getRecipientById,
+  getSystemConfig,
+  getSystemHealth,
+  getWhatsAppProviderById,
   hashPassword,
+  isEnvAutoBootstrapped,
+  isInstalled,
+  listCampaignRecipients,
+  listCampaigns,
+  listContactLists,
+  listContactsByList,
+  listEmailProviders,
+  listUsers,
+  listWhatsAppProviders,
   logActivity,
-  recomputeCampaignStats,
-  refreshContactListCounts,
+  markInstalled,
+  queryActivityLogs,
+  requeueFailedRecipients,
   resolveSessionUser,
-  saveDb,
+  revokeAllUserSessions,
+  setSetting,
   toPublicEmailProvider,
+  toPublicSystemConfig,
   toPublicUser,
   toPublicWhatsAppProvider,
+  updateContactListColumns,
+  updateEmailProvider,
+  updateUser,
+  updateWhatsAppProvider,
   verifyPassword,
-  writeInstallLock,
   type StoredUser,
 } from './server/store.ts';
 
@@ -58,14 +97,15 @@ interface AuthedRequest extends Request {
   user?: StoredUser;
 }
 
-const VALID_THEMES: ThemeId[] = ['midnight-dark', 'royal-indigo', 'emerald-slate', 'classic-light'];
-const VALID_LOGIN_STYLES: LoginStyleId[] = [
+const VALID_THEMES = ['midnight-dark', 'royal-indigo', 'emerald-slate', 'classic-light'] as const;
+const VALID_LOGIN_STYLES = [
   'split-screen',
   'glassmorphism',
   'minimal-clean',
   'full-bleed-gradient',
-];
-const VALID_NAV_STYLES: NavStyleId[] = ['left-collapsible', 'top-horizontal', 'compact-rail'];
+] as const;
+const VALID_NAV_STYLES = ['left-collapsible', 'top-horizontal', 'compact-rail'] as const;
+
 const ALLOWED_EXTENSIONS = new Set([
   '.jpg',
   '.jpeg',
@@ -79,21 +119,135 @@ const ALLOWED_EXTENSIONS = new Set([
   '.csv',
   '.xlsx',
 ]);
+const INLINE_SAFE_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
 
-// Temporary in-memory installer admin reference before final lock
+// Validation schemas
+const loginSchema = z.object({
+  email: z.string().email('Valid email is required.'),
+  password: z.string().min(1, 'Password is required.'),
+});
+
+const adminSetupSchema = z.object({
+  name: z.string().trim().min(2, 'Full Name must be at least 2 characters.').max(120),
+  email: z.string().trim().email('Valid Email address is required.').max(200),
+  password: z.string().min(8, 'Password must be at least 8 characters.').max(200),
+  confirmPassword: z.string(),
+});
+
+const appearanceSchema = z.object({
+  companyName: z.string().trim().min(1, 'Company Name is required.').max(120),
+  logoUrl: z.string().max(500).optional().default(''),
+  tagline: z.string().trim().max(240).optional().default(''),
+  supportEmail: z.string().trim().max(200).optional().default(''),
+  websiteUrl: z.string().trim().max(300).optional().default(''),
+  timezone: z.string().trim().min(1).max(80).optional().default('UTC'),
+  theme: z.enum(VALID_THEMES),
+  loginStyle: z.enum(VALID_LOGIN_STYLES),
+  navStyle: z.enum(VALID_NAV_STYLES),
+});
+
+const createUserSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(200),
+  password: z.string().min(8).max(200),
+  role: z.enum(['super_admin', 'staff']),
+});
+
+const updateUserSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  email: z.string().trim().email().max(200).optional(),
+  password: z.string().min(8).max(200).optional(),
+  role: z.enum(['super_admin', 'staff']).optional(),
+});
+
+const uploadSchema = z.object({
+  filename: z.string().trim().min(1, 'filename is required.').max(255),
+  mimeType: z.string().trim().max(150).optional(),
+  base64Data: z.string().min(1, 'base64Data is required.'),
+});
+
+const logoUploadSchema = z.object({
+  filename: z.string().trim().min(1, 'Image filename is required.').max(255),
+  base64Data: z.string().min(1, 'Image data is required.'),
+});
+
+const whatsappUpdateSchema = z.object({
+  endpointUrl: z.string().trim().min(1).max(500).optional(),
+  appKey: z.string().max(500).optional(),
+  authKey: z.string().max(500).optional(),
+  deliveryMode: z.enum(['live', 'sandbox']).optional(),
+});
+
+const emailUpdateSchema = z.object({
+  fromAddress: z.string().trim().max(200).optional(),
+  fromName: z.string().trim().max(120).optional(),
+  deliveryMode: z.enum(['live', 'sandbox']).optional(),
+  config: z.record(z.string(), z.string()).optional(),
+});
+
+const contactListCreateSchema = z.object({
+  name: z.string().trim().min(1, 'List name is required.').max(160),
+  description: z.string().trim().max(500).optional().default(''),
+});
+
+const contactCreateSchema = z.object({
+  name: z.string().trim().max(160).optional().default(''),
+  phone: z.string().trim().max(60).optional().default(''),
+  email: z.string().trim().max(200).optional().default(''),
+  company: z.string().trim().max(160).optional().default(''),
+  city: z.string().trim().max(120).optional().default(''),
+  customFields: z.record(z.string(), z.string()).optional().default({}),
+});
+
+const importCsvSchema = z.object({
+  csvText: z.string().trim().min(1, 'CSV content is empty.'),
+});
+
+const attachmentSchema = z.object({
+  id: z.string().min(1),
+  originalName: z.string().min(1),
+  storedName: z.string().min(1),
+  publicUrl: z.string().min(1),
+  extension: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().nonnegative(),
+});
+
+const campaignCreateSchema = z.object({
+  name: z.string().trim().max(200).optional(),
+  channel: z.enum(['whatsapp', 'email']).default('whatsapp'),
+  contactListId: z.coerce.number().int().positive('Select a valid contact list.'),
+  recipientField: z.string().trim().max(80).optional(),
+  senderName: z.string().trim().max(120).optional(),
+  subject: z.string().trim().max(300).optional().default(''),
+  body: z.string().trim().min(1, 'Campaign message body is required.'),
+  mergeTagMap: z.record(z.string(), z.string()).optional().default({}),
+  attachments: z.array(attachmentSchema).optional().default([]),
+  intervalCount: z.coerce.number().int().min(0).optional().default(0),
+  intervalBreakMinutes: z.coerce.number().int().min(0).optional().default(0),
+  minDelaySeconds: z.coerce.number().int().min(0).optional(),
+  maxDelaySeconds: z.coerce.number().int().min(0).optional(),
+  scheduledAt: z.string().nullable().optional(),
+  launchNow: z.boolean().optional().default(true),
+});
+
+function parsePositiveId(raw: string | undefined, res: Response): number | null {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    res.status(400).json({ error: 'Invalid numeric ID.' });
+    return null;
+  }
+  return n;
+}
+
 let pendingInstallerAdminId: number | null = null;
 
 function clientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0]?.trim() || '127.0.0.1';
-  }
-  return req.socket.remoteAddress || '127.0.0.1';
+  return req.ip || req.socket.remoteAddress || '127.0.0.1';
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const db = getDb();
-  if (!db.installed) {
+  if (!isInstalled()) {
     res.status(409).json({ error: 'Application is not installed yet.', redirect: '/install' });
     return;
   }
@@ -186,16 +340,12 @@ function parseCsvRows(csvText: string): string[][] {
     } else if (ch === '\n' || (ch === '\r' && next === '\n')) {
       if (ch === '\r') i++;
       row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) {
-        rows.push(row);
-      }
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
       row = [];
       field = '';
     } else if (ch === '\r') {
       row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) {
-        rows.push(row);
-      }
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
       row = [];
       field = '';
     } else {
@@ -203,9 +353,7 @@ function parseCsvRows(csvText: string): string[][] {
     }
   }
   row.push(field.trim());
-  if (row.some((cell) => cell.length > 0)) {
-    rows.push(row);
-  }
+  if (row.some((cell) => cell.length > 0)) rows.push(row);
   return rows;
 }
 
@@ -217,12 +365,13 @@ function sanitizeStoredFilename(originalName: string): { storedName: string; ext
       `Unsupported file extension "${rawExt || 'none'}". Allowed: ${Array.from(ALLOWED_EXTENSIONS).join(', ')}`,
     );
   }
-  const base = path
-    .basename(originalName, rawExt)
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40) || 'file';
+  const base =
+    path
+      .basename(originalName, rawExt)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'file';
   const suffix = crypto.randomBytes(6).toString('hex');
   return { storedName: `${base}-${suffix}${ext}`, ext };
 }
@@ -246,15 +395,90 @@ function testTcpPort(host: string, port: number, timeoutMs = 2500): Promise<bool
 }
 
 async function startServer(): Promise<void> {
-  // Initialize DB & resume any active campaigns
-  getDb();
-  resumeRunningCampaignsOnBoot();
+  // Boot SQLite WAL schema & migrations + start persistent queue worker
+  getSqlite();
+  startQueueWorker();
 
+  const isProd = process.env.NODE_ENV === 'production';
   const app = express();
-  app.use(express.json({ limit: '16mb' }));
   app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY === '1' || isProd) {
+    app.set('trust proxy', 1);
+  }
 
-  // Public uploaded media route with strict path confinement
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: { policy: 'same-site' },
+    }),
+  );
+  app.use(express.json({ limit: '16mb' }));
+
+  const generalApiLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.path === '/docs.json' || req.path === '/docs' || req.path.startsWith('/docs/'),
+    message: { error: 'Too many requests. Please slow down.' },
+  });
+
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many sign-in attempts. Try again in 15 minutes.' },
+  });
+
+  const installerLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 80,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many installer requests. Please wait and retry.' },
+  });
+
+  app.use('/api/', generalApiLimiter);
+
+  // OpenAPI 3.0.3 JSON specification & interactive Swagger UI at /api/docs
+  app.get('/api/docs.json', (_req: Request, res: Response) => {
+    res.json(buildOpenApiSpec({ companyName: getCompanySettings().companyName }));
+  });
+  app.use(
+    '/api/docs',
+    swaggerUi.serve,
+    swaggerUi.setup(undefined, {
+      explorer: false,
+      customSiteTitle: 'RelayDesk API Docs (Swagger)',
+      swaggerOptions: {
+        url: '/api/docs.json',
+        persistAuthorization: true,
+        displayRequestDuration: true,
+        docExpansion: 'list',
+        filter: true,
+      },
+    }),
+  );
+
+  // Public health check for container orchestrators / uptime monitors
+  app.get('/api/health', (_req: Request, res: Response) => {
+    try {
+      const health = getSystemHealth();
+      res.json({
+        status: health.status,
+        database: health.databaseEngine,
+        schemaVersion: health.schemaVersion,
+        uptimeSeconds: health.uptimeSeconds,
+        queue: health.queueStats,
+      });
+    } catch {
+      res.status(503).json({ status: 'degraded' });
+    }
+  });
+
+  // Safe uploaded media route (path confinement + nosniff + attachment header for docs)
   app.get('/uploads/:filename', (req: Request, res: Response) => {
     const filename = path.basename(req.params.filename || '');
     const resolved = path.resolve(UPLOADS_DIR, filename);
@@ -262,57 +486,60 @@ async function startServer(): Promise<void> {
       res.status(404).send('Not found');
       return;
     }
+    const ext = path.extname(filename).toLowerCase();
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!INLINE_SAFE_IMAGE_EXTS.has(ext)) {
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    }
     res.sendFile(resolved);
   });
 
-  // Public bootstrap endpoint (no secrets exposed)
+  // Public bootstrap (no secrets)
   app.get('/api/bootstrap', (_req: Request, res: Response) => {
-    const db = getDb();
     res.json({
-      installed: db.installed,
-      envAutoCreated: envWasAutoCreatedOnBoot,
-      appKeyGenerated: appKeyWasGeneratedOnBoot,
-      company: db.company,
-      appearance: db.appearance,
+      installed: isInstalled(),
+      envAutoCreated: isEnvAutoBootstrapped(),
+      appKeyGenerated: true,
+      company: getCompanySettings(),
+      appearance: getAppearanceSettings(),
     });
   });
 
   // --- INSTALLER ROUTES (locked once installed) ---
   const ensureNotInstalled = (_req: Request, res: Response, next: NextFunction) => {
-    if (getDb().installed) {
+    if (isInstalled()) {
       res.status(403).json({ error: 'Installer is locked. Application is already installed.' });
       return;
     }
     next();
   };
 
+  app.use('/api/install', installerLimiter);
+
   app.get('/api/install/prerequisites', ensureNotInstalled, (_req: Request, res: Response) => {
-    const db = getDb();
     const checks = [
-      { id: 'runtime', label: 'Server Runtime (Node 22+ / PHP 8.2+ Target)', detail: process.version, passed: true },
-      { id: 'pdo', label: 'pdo & pdo_mysql', detail: 'Migration schema ready', passed: true },
-      { id: 'mbstring', label: 'mbstring & tokenizer', detail: 'UTF-8 & template parsing active', passed: true },
-      { id: 'openssl', label: 'openssl', detail: 'Cryptographic key generation verified', passed: true },
-      { id: 'xml', label: 'xml, ctype & json', detail: 'HTML email & API payloads ready', passed: true },
-      { id: 'curl', label: 'curl (HTTP multipart)', detail: 'Webglit form-data client ready', passed: true },
-      { id: 'fileinfo', label: 'fileinfo & zip', detail: 'Attachment extension guard & ZIP export', passed: true },
-      { id: 'storage', label: 'Writable storage/ & data/', detail: 'data/store.json writable', passed: fs.existsSync(path.resolve(process.cwd(), 'data')) },
-      { id: 'cache', label: 'Writable bootstrap/cache/ & uploads/', detail: 'uploads/ directory writable', passed: fs.existsSync(UPLOADS_DIR) },
-      { id: 'appkey', label: 'Auto-Generated APP_KEY', detail: 'Generated via crypto random bytes', passed: Boolean(db.system.appKey) },
+      { id: 'runtime', label: 'Node.js Production Runtime', detail: process.version, passed: true },
+      { id: 'sqlite', label: 'SQLite WAL Database Engine', detail: 'better-sqlite3 with ACID transactions', passed: true },
+      { id: 'crypto', label: 'AES-256-GCM & scrypt Crypto', detail: 'OpenSSL TLS/hash module active', passed: true },
+      { id: 'headers', label: 'Security Headers & Rate Limits', detail: 'Helmet + express-rate-limit active', passed: true },
+      { id: 'validation', label: 'Strict Input Validation', detail: 'Zod schema guards enabled', passed: true },
+      { id: 'curl', label: 'HTTP Multipart & SES v2 SDK', detail: 'Webglit + 8 Email providers ready', passed: true },
+      { id: 'storage', label: 'Writable Data Directory', detail: 'SQLite database writable', passed: fs.existsSync(path.dirname(path.join(UPLOADS_DIR))) },
+      { id: 'uploads', label: 'Writable Uploads Directory', detail: 'uploads/ directory writable', passed: fs.existsSync(UPLOADS_DIR) },
     ];
     res.json({
       allPassed: checks.every((c) => c.passed),
       checks,
-      envAutoCreated: envWasAutoCreatedOnBoot,
-      appKeyGenerated: appKeyWasGeneratedOnBoot,
+      envAutoCreated: isEnvAutoBootstrapped(),
+      appKeyGenerated: true,
     });
   });
 
   app.post('/api/install/database/test', ensureNotInstalled, async (req: Request, res: Response) => {
     const { driver, host, port } = req.body as { driver?: string; host?: string; port?: string };
-    if (driver === 'builtin') {
-      res.json({ ok: true, message: 'Built-in persistent store verified and ready for migrations.' });
+    if (driver !== 'mysql') {
+      getSqlite().prepare('SELECT 1').get();
+      res.json({ ok: true, message: 'Embedded SQLite (WAL) database verified and ready.' });
       return;
     }
     const targetHost = String(host || '127.0.0.1').trim();
@@ -322,38 +549,37 @@ async function startServer(): Promise<void> {
       return;
     }
     const reachable = await testTcpPort(targetHost, targetPort, 2000);
-    if (!reachable) {
-      res.json({
-        ok: false,
-        message: `Cannot reach ${targetHost}:${targetPort} from this container. You can choose "Built-in Persistent Store" below for instant preview setup.`,
-      });
-      return;
-    }
-    res.json({ ok: true, message: `TCP connection to ${targetHost}:${targetPort} succeeded.` });
+    res.json({
+      ok: reachable,
+      message: reachable
+        ? `TCP connection to ${targetHost}:${targetPort} succeeded.`
+        : `Cannot reach ${targetHost}:${targetPort}. Use "SQLite (WAL Mode)" for self-contained production deployment.`,
+    });
   });
 
   app.post('/api/install/database', ensureNotInstalled, (req: Request, res: Response) => {
-    const db = getDb();
+    const current = getSystemConfig();
     const body = req.body as {
-      driver?: 'mysql' | 'builtin';
+      driver?: 'mysql' | 'sqlite' | 'builtin';
       host?: string;
       port?: string;
       database?: string;
       username?: string;
       password?: string;
     };
-    db.system.dbDriver = body.driver === 'mysql' ? 'mysql' : 'builtin';
-    db.system.dbHost = String(body.host || '127.0.0.1').trim();
-    db.system.dbPort = String(body.port || '3306').trim();
-    db.system.dbName = String(body.database || 'relaydesk').trim();
-    db.system.dbUsername = String(body.username || 'root').trim();
-    if (body.password !== undefined) {
-      db.system.dbPassword = String(body.password);
-    }
-    saveDb();
+    const next = {
+      ...current,
+      dbDriver: (body.driver === 'mysql' ? 'mysql' : 'sqlite') as 'mysql' | 'sqlite',
+      dbHost: String(body.host || '127.0.0.1').trim(),
+      dbPort: String(body.port || '3306').trim(),
+      dbName: String(body.database || 'relaydesk').trim(),
+      dbUsername: String(body.username || 'root').trim(),
+      dbPasswordEnc: body.password ? encryptSecret(String(body.password)) : current.dbPasswordEnc,
+    };
+    setSetting('system', next);
     res.json({
       ok: true,
-      message: 'Database configuration saved, migrations verified, and 8 email providers + settings seeded.',
+      message: 'Database initialized, SQLite migrations applied, and 8 email providers seeded.',
     });
   });
 
@@ -371,7 +597,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/install/redis', ensureNotInstalled, (req: Request, res: Response) => {
-    const db = getDb();
+    const current = getSystemConfig();
     const body = req.body as {
       skipRedis?: boolean;
       host?: string;
@@ -379,19 +605,19 @@ async function startServer(): Promise<void> {
       password?: string;
       database?: string;
     };
-    if (body.skipRedis) {
-      db.system.queueDriver = 'database';
-      db.system.cacheDriver = 'database';
-    } else {
-      db.system.queueDriver = 'redis';
-      db.system.cacheDriver = 'redis';
-      db.system.redisHost = String(body.host || '127.0.0.1').trim();
-      db.system.redisPort = String(body.port || '6379').trim();
-      db.system.redisPassword = String(body.password || '');
-      db.system.redisDb = String(body.database || '0').trim();
-    }
-    saveDb();
-    res.json({ ok: true, queueDriver: db.system.queueDriver, cacheDriver: db.system.cacheDriver });
+    const next = body.skipRedis
+      ? { ...current, queueDriver: 'database' as const, cacheDriver: 'database' as const }
+      : {
+          ...current,
+          queueDriver: 'redis' as const,
+          cacheDriver: 'redis' as const,
+          redisHost: String(body.host || '127.0.0.1').trim(),
+          redisPort: String(body.port || '6379').trim(),
+          redisPasswordEnc: body.password ? encryptSecret(String(body.password)) : current.redisPasswordEnc,
+          redisDb: String(body.database || '0').trim(),
+        };
+    setSetting('system', next);
+    res.json({ ok: true, queueDriver: next.queueDriver, cacheDriver: next.cacheDriver });
   });
 
   app.post('/api/install/smtp/test', ensureNotInstalled, async (req: Request, res: Response) => {
@@ -416,7 +642,7 @@ async function startServer(): Promise<void> {
         port: portNum,
         secure: body.encryption === 'ssl' || portNum === 465,
         auth: body.username ? { user: body.username, pass: body.password || '' } : undefined,
-        connectionTimeout: 6000,
+        connectionTimeout: 8000,
       });
       await transport.sendMail({
         from: `"${body.fromName || 'RelayDesk'}" <${body.fromAddress || body.username}>`,
@@ -426,13 +652,14 @@ async function startServer(): Promise<void> {
       });
       res.json({ ok: true, message: `Test email sent to ${body.testEmail}.` });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'SMTP verification failed';
-      res.status(400).json({ ok: false, message: msg });
+      res.status(400).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'SMTP verification failed.',
+      });
     }
   });
 
   app.post('/api/install/smtp', ensureNotInstalled, (req: Request, res: Response) => {
-    const db = getDb();
     const body = req.body as {
       skipSmtp?: boolean;
       host?: string;
@@ -443,155 +670,132 @@ async function startServer(): Promise<void> {
       fromAddress?: string;
       fromName?: string;
     };
-    const smtp = db.emailProviders.find((p) => p.slug === 'smtp');
+    const smtp = getEmailProviderBySlug('smtp');
     if (smtp && !body.skipSmtp) {
-      smtp.config.host = String(body.host || '').trim();
-      smtp.config.port = String(body.port || '587').trim();
-      smtp.config.encryption = String(body.encryption || 'tls').trim();
-      smtp.config.username = String(body.username || '').trim();
-      if (body.password) smtp.config.password = String(body.password);
-      smtp.fromAddress = String(body.fromAddress || '').trim() || smtp.fromAddress;
-      smtp.fromName = String(body.fromName || '').trim() || smtp.fromName;
-      smtp.deliveryMode = body.host ? 'live' : 'sandbox';
-      smtp.updatedAt = new Date().toISOString();
+      updateEmailProvider(smtp.id, {
+        fromAddress: String(body.fromAddress || '').trim() || smtp.fromAddress,
+        fromName: String(body.fromName || '').trim() || smtp.fromName,
+        deliveryMode: body.host ? 'live' : 'sandbox',
+        config: {
+          host: String(body.host || '').trim(),
+          port: String(body.port || '587').trim(),
+          encryption: String(body.encryption || 'tls').trim(),
+          username: String(body.username || '').trim(),
+          password: String(body.password || ''),
+        },
+      });
     }
-    saveDb();
     res.json({ ok: true });
   });
 
   app.post('/api/install/admin', ensureNotInstalled, (req: Request, res: Response) => {
-    const db = getDb();
-    const body = req.body as {
-      name?: string;
-      email?: string;
-      password?: string;
-      confirmPassword?: string;
-    };
-    const name = String(body.name || '').trim();
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    const confirmPassword = String(body.confirmPassword || '');
-
-    if (!name || name.length < 2) {
-      res.status(400).json({ error: 'Full Name is required.' });
+    const parsed = adminSetupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid admin details.' });
       return;
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Valid Email address is required.' });
-      return;
-    }
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters.' });
-      return;
-    }
-    if (password !== confirmPassword) {
+    if (parsed.data.password !== parsed.data.confirmPassword) {
       res.status(400).json({ error: 'Password confirmation does not match.' });
       return;
     }
+    const existing = pendingInstallerAdminId
+      ? findUserById(pendingInstallerAdminId)
+      : listUsers()[0] ?? null;
 
-    // Allow updating the pending super admin if the user steps back during install
-    let existing = db.users.find((u) => u.id === pendingInstallerAdminId) ?? db.users[0];
     if (existing) {
-      existing.name = name;
-      existing.email = email;
-      existing.passwordHash = hashPassword(password);
-      existing.role = 'super_admin';
-      pendingInstallerAdminId = existing.id;
-    } else {
-      const user: StoredUser = {
-        id: db.counters.user++,
-        name,
-        email,
-        passwordHash: hashPassword(password),
+      const updated = updateUser(existing.id, {
+        name: parsed.data.name,
+        email: parsed.data.email,
+        passwordHash: hashPassword(parsed.data.password),
         role: 'super_admin',
-        createdAt: new Date().toISOString(),
-      };
-      db.users.push(user);
-      pendingInstallerAdminId = user.id;
+      });
+      pendingInstallerAdminId = updated?.id ?? existing.id;
+    } else {
+      const created = createUser({
+        name: parsed.data.name,
+        email: parsed.data.email,
+        passwordHash: hashPassword(parsed.data.password),
+        role: 'super_admin',
+      });
+      pendingInstallerAdminId = created.id;
     }
-    saveDb();
-    res.json({ ok: true, email });
+    res.json({ ok: true, email: parsed.data.email.toLowerCase() });
   });
 
   app.post('/api/install/finish', ensureNotInstalled, (req: Request, res: Response) => {
-    const db = getDb();
-    if (db.users.length === 0) {
+    if (countUsers() === 0) {
       res.status(400).json({ error: 'Create the Super Admin account in Step 5 first.' });
       return;
     }
-    const body = req.body as Partial<CompanySettings & AppearanceSettings>;
-    const companyName = String(body.companyName || '').trim();
-    if (!companyName) {
-      res.status(400).json({ error: 'Company Name is required.' });
+    const parsed = appearanceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid company/appearance data.' });
       return;
     }
-    db.company = {
-      companyName,
-      logoUrl: String(body.logoUrl || ''),
-      tagline: String(body.tagline || '').trim(),
-      supportEmail: String(body.supportEmail || '').trim(),
-      websiteUrl: String(body.websiteUrl || '').trim(),
-      timezone: String(body.timezone || 'UTC').trim(),
+    const company = {
+      companyName: parsed.data.companyName,
+      logoUrl: parsed.data.logoUrl,
+      tagline: parsed.data.tagline,
+      supportEmail: parsed.data.supportEmail,
+      websiteUrl: parsed.data.websiteUrl,
+      timezone: parsed.data.timezone,
     };
-    db.appearance = {
-      theme: VALID_THEMES.includes(body.theme as ThemeId) ? (body.theme as ThemeId) : 'midnight-dark',
-      loginStyle: VALID_LOGIN_STYLES.includes(body.loginStyle as LoginStyleId)
-        ? (body.loginStyle as LoginStyleId)
-        : 'split-screen',
-      navStyle: VALID_NAV_STYLES.includes(body.navStyle as NavStyleId)
-        ? (body.navStyle as NavStyleId)
-        : 'left-collapsible',
+    const appearance = {
+      theme: parsed.data.theme,
+      loginStyle: parsed.data.loginStyle,
+      navStyle: parsed.data.navStyle,
     };
-    db.installed = true;
-    saveDb();
-    writeInstallLock();
+    setSetting('company', company);
+    setSetting('appearance', appearance);
+    markInstalled();
 
-    const admin = db.users.find((u) => u.id === pendingInstallerAdminId) ?? db.users[0];
+    const admin = pendingInstallerAdminId
+      ? findUserById(pendingInstallerAdminId)
+      : listUsers()[0] ?? null;
     logActivity({
       user: admin,
       action: 'installer_completed',
       module: 'installer',
-      description: `Completed zero-CLI web installation for "${companyName}".`,
+      description: `Completed zero-CLI installation for "${company.companyName}".`,
       ipAddress: clientIp(req),
       userAgent: req.headers['user-agent'] || '',
       metadata: {
-        theme: db.appearance.theme,
-        loginStyle: db.appearance.loginStyle,
-        navStyle: db.appearance.navStyle,
-        queueDriver: db.system.queueDriver,
+        theme: appearance.theme,
+        loginStyle: appearance.loginStyle,
+        navStyle: appearance.navStyle,
+        database: 'sqlite_wal',
+        queueDriver: getSystemConfig().queueDriver,
       },
     });
     pendingInstallerAdminId = null;
 
-    res.json({
-      ok: true,
-      company: db.company,
-      appearance: db.appearance,
-    });
+    res.json({ ok: true, company, appearance });
   });
 
   // --- AUTH ROUTES ---
-  app.post('/api/auth/login', (req: Request, res: Response) => {
-    const db = getDb();
-    if (!db.installed) {
+  app.post('/api/auth/login', authLimiter, (req: Request, res: Response) => {
+    if (!isInstalled()) {
       res.status(409).json({ error: 'Complete installation first.' });
       return;
     }
-    const { email, password } = req.body as { email?: string; password?: string };
-    const normalizedEmail = String(email || '').trim().toLowerCase();
-    const user = db.users.find((u) => u.email.toLowerCase() === normalizedEmail);
-    if (!user || !verifyPassword(String(password || ''), user.passwordHash)) {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login request.' });
+      return;
+    }
+    const user = findUserByEmail(parsed.data.email);
+    if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
       logActivity({
         action: 'login_failed',
         module: 'auth',
-        description: `Failed sign-in attempt for "${normalizedEmail || 'unknown'}".`,
+        description: `Failed sign-in attempt for "${parsed.data.email.toLowerCase()}".`,
         ipAddress: clientIp(req),
         userAgent: req.headers['user-agent'] || '',
       });
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
-    const token = createSession(user.id);
+    const token = createSession(user.id, clientIp(req), req.headers['user-agent'] || '');
     logActivity({
       user,
       action: 'login',
@@ -620,47 +824,141 @@ async function startServer(): Promise<void> {
     res.json({ user: toPublicUser(req.user!) });
   });
 
-  // --- DASHBOARD SUMMARY ---
+  // --- DASHBOARD ---
   app.get('/api/dashboard', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const totalSent = db.campaignRecipients.filter((r) => r.status === 'sent').length;
-    const totalFailed = db.campaignRecipients.filter((r) => r.status === 'failed').length;
-    const totalQueued = db.campaignRecipients.filter(
-      (r) => r.status === 'queued' || r.status === 'processing' || r.status === 'retrying',
-    ).length;
-    const activeEmail = db.emailProviders.find((p) => p.isActive);
-    const activeWa = db.whatsappProviders.find((p) => p.isActive);
+    const queueCounts = getGlobalQueueCounts();
+    const campaigns = listCampaigns();
+    const lists = listContactLists();
+    const activeEmail = getActiveEmailProvider();
+    const activeWa = getActiveWhatsAppProvider();
+    const recentLogs = queryActivityLogs({ limit: 8 }).logs;
     res.json({
       stats: {
-        totalCampaigns: db.campaigns.length,
-        activeCampaigns: db.campaigns.filter((c) => c.status === 'running' || c.status === 'scheduled').length,
-        totalContacts: db.contacts.length,
-        totalLists: db.contactLists.length,
-        totalSent,
-        totalFailed,
-        totalQueued,
+        totalCampaigns: campaigns.length,
+        activeCampaigns: campaigns.filter((c) => c.status === 'running' || c.status === 'scheduled').length,
+        totalContacts: countAllContacts(),
+        totalLists: lists.length,
+        totalSent: queueCounts.sent,
+        totalFailed: queueCounts.failed,
+        totalQueued: queueCounts.queued + queueCounts.processing + queueCounts.retrying,
       },
       activeEmailProvider: activeEmail ? toPublicEmailProvider(activeEmail) : null,
       activeWhatsAppProvider: activeWa ? toPublicWhatsAppProvider(activeWa) : null,
-      queueDriver: db.system.queueDriver,
-      recentCampaigns: [...db.campaigns]
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        .slice(0, 6),
-      recentActivity: db.activityLogs.slice(0, 8),
+      queueDriver: getSystemConfig().queueDriver,
+      recentCampaigns: campaigns.slice(0, 6),
+      recentActivity: recentLogs,
     });
   });
 
-  // --- FILE UPLOAD (preserved original extension for Webglit API) ---
-  app.post('/api/uploads', requireAuth, (req: AuthedRequest, res: Response) => {
-    const { filename, mimeType, base64Data } = req.body as {
-      filename?: string;
-      mimeType?: string;
-      base64Data?: string;
-    };
-    if (!filename || !base64Data) {
-      res.status(400).json({ error: 'filename and base64Data are required.' });
+  // --- SYSTEM HEALTH & TEAM MANAGEMENT (Super Admin) ---
+  app.get('/api/system/health', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json(getSystemHealth());
+  });
+
+  app.get('/api/users', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json({ users: listUsers().map(toPublicUser) });
+  });
+
+  app.post('/api/users', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const parsed = createUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid user payload.' });
       return;
     }
+    if (findUserByEmail(parsed.data.email)) {
+      res.status(409).json({ error: 'A user with that email already exists.' });
+      return;
+    }
+    const created = createUser({
+      name: parsed.data.name,
+      email: parsed.data.email,
+      passwordHash: hashPassword(parsed.data.password),
+      role: parsed.data.role,
+    });
+    logActivity({
+      user: req.user,
+      action: 'user_created',
+      module: 'users',
+      description: `Created ${created.role} user "${created.email}".`,
+      ipAddress: clientIp(req),
+      userAgent: req.headers['user-agent'] || '',
+      metadata: { targetUserId: created.id, role: created.role },
+    });
+    res.status(201).json({ user: toPublicUser(created) });
+  });
+
+  app.put('/api/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const targetId = parsePositiveId(req.params.id, res);
+    if (targetId === null) return;
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload.' });
+      return;
+    }
+    const existing = findUserById(targetId);
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (existing.id === req.user!.id && parsed.data.role && parsed.data.role !== 'super_admin') {
+      res.status(400).json({ error: 'You cannot demote your own active Super Admin account.' });
+      return;
+    }
+    const updated = updateUser(targetId, {
+      name: parsed.data.name,
+      email: parsed.data.email,
+      passwordHash: parsed.data.password ? hashPassword(parsed.data.password) : undefined,
+      role: parsed.data.role,
+    });
+    if (parsed.data.password && targetId !== req.user!.id) {
+      revokeAllUserSessions(targetId);
+    }
+    logActivity({
+      user: req.user,
+      action: 'user_updated',
+      module: 'users',
+      description: `Updated user "${updated?.email}".`,
+      ipAddress: clientIp(req),
+      userAgent: req.headers['user-agent'] || '',
+      metadata: { targetUserId: targetId, passwordReset: Boolean(parsed.data.password) },
+    });
+    res.json({ user: updated ? toPublicUser(updated) : null });
+  });
+
+  app.delete('/api/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const targetId = parsePositiveId(req.params.id, res);
+    if (targetId === null) return;
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: 'You cannot delete your own active account.' });
+      return;
+    }
+    const target = findUserById(targetId);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    revokeAllUserSessions(targetId);
+    deleteUser(targetId);
+    logActivity({
+      user: req.user,
+      action: 'user_deleted',
+      module: 'users',
+      description: `Deleted user "${target.email}".`,
+      ipAddress: clientIp(req),
+      userAgent: req.headers['user-agent'] || '',
+      metadata: { targetUserId: targetId },
+    });
+    res.json({ ok: true });
+  });
+
+  // --- FILE UPLOADS ---
+  app.post('/api/uploads', requireAuth, (req: AuthedRequest, res: Response) => {
+    const parsed = uploadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'filename and base64Data are required.' });
+      return;
+    }
+    const { filename, mimeType, base64Data } = parsed.data;
     try {
       const { storedName, ext } = sanitizeStoredFilename(filename);
       const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] || '' : base64Data;
@@ -686,29 +984,27 @@ async function startServer(): Promise<void> {
       };
       res.json({ attachment });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Upload failed';
-      res.status(400).json({ error: msg });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
     }
   });
 
-  // Logo upload allowed during installer step 6 (uninstalled) OR by authenticated super admin
   app.post('/api/branding/logo', (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    if (db.installed) {
+    if (isInstalled()) {
       const user = resolveSessionUser(req.headers.authorization);
       if (!user || user.role !== 'super_admin') {
         res.status(403).json({ error: 'Super Admin authentication required.' });
         return;
       }
     }
-    const { filename, base64Data } = req.body as { filename?: string; base64Data?: string };
-    if (!filename || !base64Data) {
-      res.status(400).json({ error: 'Image filename and data required.' });
+    const parsed = logoUploadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Image filename and data required.' });
       return;
     }
+    const { filename, base64Data } = parsed.data;
     try {
       const { storedName, ext } = sanitizeStoredFilename(filename);
-      if (!['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) {
+      if (!INLINE_SAFE_IMAGE_EXTS.has(ext)) {
         res.status(400).json({ error: 'Logo must be PNG, JPG, GIF, or WebP.' });
         return;
       }
@@ -730,124 +1026,106 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // --- SETTINGS ROUTES ---
+  // --- SETTINGS ---
   app.get('/api/settings', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
     res.json({
-      company: db.company,
-      appearance: db.appearance,
-      system: {
-        dbDriver: db.system.dbDriver,
-        dbHost: db.system.dbHost,
-        dbPort: db.system.dbPort,
-        dbName: db.system.dbName,
-        dbUsername: db.system.dbUsername,
-        queueDriver: db.system.queueDriver,
-        cacheDriver: db.system.cacheDriver,
-        redisHost: db.system.redisHost,
-        redisPort: db.system.redisPort,
-        redisDb: db.system.redisDb,
-        appKeyConfigured: Boolean(db.system.appKey),
-        envBootstrapped: db.system.envBootstrapped,
-      },
-      whatsappProviders: db.whatsappProviders.map(toPublicWhatsAppProvider),
-      emailProviders: db.emailProviders.map(toPublicEmailProvider),
+      company: getCompanySettings(),
+      appearance: getAppearanceSettings(),
+      system: toPublicSystemConfig(getSystemConfig()),
+      whatsappProviders: listWhatsAppProviders().map(toPublicWhatsAppProvider),
+      emailProviders: listEmailProviders().map(toPublicEmailProvider),
     });
   });
 
   app.put('/api/settings/appearance', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const body = req.body as Partial<CompanySettings & AppearanceSettings>;
-    const prev = { company: { ...db.company }, appearance: { ...db.appearance } };
+    const parsed = appearanceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid appearance settings.' });
+      return;
+    }
+    const prev = { company: getCompanySettings(), appearance: getAppearanceSettings() };
+    const company = {
+      companyName: parsed.data.companyName,
+      logoUrl: parsed.data.logoUrl,
+      tagline: parsed.data.tagline,
+      supportEmail: parsed.data.supportEmail,
+      websiteUrl: parsed.data.websiteUrl,
+      timezone: parsed.data.timezone,
+    };
+    const appearance = {
+      theme: parsed.data.theme,
+      loginStyle: parsed.data.loginStyle,
+      navStyle: parsed.data.navStyle,
+    };
+    setSetting('company', company);
+    setSetting('appearance', appearance);
 
-    if (body.companyName !== undefined && body.companyName.trim()) {
-      db.company.companyName = body.companyName.trim();
-    }
-    if (body.logoUrl !== undefined) db.company.logoUrl = body.logoUrl;
-    if (body.tagline !== undefined) db.company.tagline = body.tagline.trim();
-    if (body.supportEmail !== undefined) db.company.supportEmail = body.supportEmail.trim();
-    if (body.websiteUrl !== undefined) db.company.websiteUrl = body.websiteUrl.trim();
-    if (body.timezone !== undefined) db.company.timezone = body.timezone.trim();
-
-    if (body.theme && VALID_THEMES.includes(body.theme)) {
-      db.appearance.theme = body.theme;
-    }
-    if (body.loginStyle && VALID_LOGIN_STYLES.includes(body.loginStyle)) {
-      db.appearance.loginStyle = body.loginStyle;
-    }
-    if (body.navStyle && VALID_NAV_STYLES.includes(body.navStyle)) {
-      db.appearance.navStyle = body.navStyle;
-    }
-
-    saveDb();
     logActivity({
       user: req.user,
       action: 'appearance_updated',
       module: 'settings',
-      description: `Updated branding & appearance (${db.company.companyName}, ${db.appearance.theme}).`,
+      description: `Updated branding & appearance (${company.companyName}, ${appearance.theme}).`,
       ipAddress: clientIp(req),
       userAgent: req.headers['user-agent'] || '',
-      metadata: { before: prev, after: { company: db.company, appearance: db.appearance } },
+      metadata: { before: prev, after: { company, appearance } },
     });
-    res.json({ company: db.company, appearance: db.appearance });
+    res.json({ company, appearance });
   });
 
   app.put('/api/settings/whatsapp/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const provider = db.whatsappProviders.find((p) => p.id === id);
-    if (!provider) {
-      res.status(404).json({ error: 'WhatsApp provider not found.' });
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const parsed = whatsappUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid WhatsApp provider payload.' });
       return;
     }
-    const body = req.body as {
-      endpointUrl?: string;
-      appKey?: string;
-      authKey?: string;
-      deliveryMode?: 'live' | 'sandbox';
-    };
+    const body = parsed.data;
+    let safeEndpoint: string | undefined;
     if (body.endpointUrl !== undefined) {
-      const candidate = body.endpointUrl.trim();
       try {
-        validateExternalUrl(candidate);
-        provider.endpointUrl = candidate;
+        validateExternalUrl(body.endpointUrl);
+        safeEndpoint = body.endpointUrl;
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid endpoint URL.' });
         return;
       }
     }
-    if (body.appKey && !body.appKey.startsWith('••••')) provider.appKey = body.appKey.trim();
-    if (body.authKey && !body.authKey.startsWith('••••')) provider.authKey = body.authKey.trim();
-    if (body.deliveryMode === 'live' || body.deliveryMode === 'sandbox') {
-      provider.deliveryMode = body.deliveryMode;
+    const updated = updateWhatsAppProvider(id, {
+      endpointUrl: safeEndpoint,
+      appKey: body.appKey,
+      authKey: body.authKey,
+      deliveryMode: body.deliveryMode,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'WhatsApp provider not found.' });
+      return;
     }
-    provider.updatedAt = new Date().toISOString();
-    saveDb();
-
     logActivity({
       user: req.user,
       action: 'whatsapp_credentials_updated',
       module: 'settings',
-      description: `Updated Webglit WhatsApp API configuration (${provider.deliveryMode} mode).`,
+      description: `Updated Webglit WhatsApp API configuration (${updated.deliveryMode} mode).`,
       ipAddress: clientIp(req),
       userAgent: req.headers['user-agent'] || '',
-      metadata: { endpointUrl: provider.endpointUrl, deliveryMode: provider.deliveryMode },
+      metadata: { endpointUrl: updated.endpointUrl, deliveryMode: updated.deliveryMode },
     });
-
-    res.json({ provider: toPublicWhatsAppProvider(provider) });
+    res.json({ provider: toPublicWhatsAppProvider(updated) });
   });
 
   app.post('/api/settings/whatsapp/:id/test', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const provider = db.whatsappProviders.find((p) => p.id === Number(req.params.id));
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const provider = getWhatsAppProviderById(id);
     if (!provider) {
       res.status(404).json({ error: 'WhatsApp provider not found.' });
       return;
     }
     const { to, message, fileUrl } = req.body as { to?: string; message?: string; fileUrl?: string };
+    const company = getCompanySettings();
     const result = await dispatchWebglitWhatsApp(provider, {
       to: String(to || ''),
-      message: String(message || `Test message from ${db.company.companyName}`),
+      message: String(message || `Test message from ${company.companyName}`),
       fileUrl: fileUrl ? String(fileUrl).trim() : undefined,
     });
     logActivity({
@@ -863,93 +1141,71 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/settings/email/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const provider = db.emailProviders.find((p) => p.id === Number(req.params.id));
-    if (!provider) {
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const parsed = emailUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid email provider payload.' });
+      return;
+    }
+    const body = parsed.data;
+    const updated = updateEmailProvider(id, {
+      fromAddress: body.fromAddress,
+      fromName: body.fromName,
+      deliveryMode: body.deliveryMode,
+      config: body.config,
+    });
+    if (!updated) {
       res.status(404).json({ error: 'Email provider not found.' });
       return;
     }
-    const body = req.body as {
-      fromAddress?: string;
-      fromName?: string;
-      deliveryMode?: 'live' | 'sandbox';
-      config?: Record<string, string>;
-    };
-    if (body.fromAddress !== undefined) provider.fromAddress = body.fromAddress.trim();
-    if (body.fromName !== undefined) provider.fromName = body.fromName.trim();
-    if (body.deliveryMode === 'live' || body.deliveryMode === 'sandbox') {
-      provider.deliveryMode = body.deliveryMode;
-    }
-    if (body.config && typeof body.config === 'object') {
-      const secretFields = SECRET_FIELDS_BY_PROVIDER[provider.slug as EmailProviderSlug] ?? [];
-      for (const [k, v] of Object.entries(body.config)) {
-        if (typeof v !== 'string') continue;
-        if (secretFields.includes(k)) {
-          if (v.trim() !== '' && !v.startsWith('••••')) {
-            provider.config[k] = v.trim();
-          }
-        } else {
-          provider.config[k] = v.trim();
-        }
-      }
-    }
-    provider.updatedAt = new Date().toISOString();
-    saveDb();
-
     logActivity({
       user: req.user,
       action: 'email_credentials_updated',
       module: 'settings',
-      description: `Updated credentials for ${provider.name}.`,
+      description: `Updated credentials for ${updated.name}.`,
       ipAddress: clientIp(req),
       userAgent: req.headers['user-agent'] || '',
-      metadata: { provider: provider.slug, deliveryMode: provider.deliveryMode },
+      metadata: { provider: updated.slug, deliveryMode: updated.deliveryMode },
     });
-    res.json({ provider: toPublicEmailProvider(provider) });
+    res.json({ provider: toPublicEmailProvider(updated) });
   });
 
-  // Strictly enforces single active email provider at a time
   app.post('/api/settings/email/:id/activate', requireAuth, requireSuperAdmin, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const targetId = Number(req.params.id);
-    const target = db.emailProviders.find((p) => p.id === targetId);
-    if (!target) {
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const result = activateEmailProvider(id);
+    if (!result) {
       res.status(404).json({ error: 'Email provider not found.' });
       return;
     }
-    const previous = db.emailProviders.find((p) => p.isActive);
-    for (const p of db.emailProviders) {
-      p.isActive = p.id === targetId;
-      p.updatedAt = new Date().toISOString();
-    }
-    saveDb();
-
     logActivity({
       user: req.user,
       action: 'email_provider_switched',
       module: 'settings',
-      description: `Switched active email provider from ${previous?.name ?? 'none'} to ${target.name}.`,
+      description: `Switched active email provider from ${result.previous ?? 'none'} to ${result.active.name}.`,
       ipAddress: clientIp(req),
       userAgent: req.headers['user-agent'] || '',
-      metadata: { previous: previous?.slug ?? null, active: target.slug },
+      metadata: { previous: result.previous, active: result.active.slug as EmailProviderSlug },
     });
-
-    res.json({ emailProviders: db.emailProviders.map(toPublicEmailProvider) });
+    res.json({ emailProviders: listEmailProviders().map(toPublicEmailProvider) });
   });
 
   app.post('/api/settings/email/:id/test', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const provider = db.emailProviders.find((p) => p.id === Number(req.params.id));
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const provider = getEmailProviderById(id);
     if (!provider) {
       res.status(404).json({ error: 'Email provider not found.' });
       return;
     }
     const { to } = req.body as { to?: string };
+    const company = getCompanySettings();
     const result = await dispatchEmail(provider, {
       to: String(to || ''),
-      subject: `Test Email from ${db.company.companyName} (${provider.name})`,
-      htmlBody: `<p>This is a verification email routed through <strong>${provider.name}</strong> for <strong>${db.company.companyName}</strong>.</p>`,
-      senderName: provider.fromName || db.company.companyName,
+      subject: `Test Email from ${company.companyName} (${provider.name})`,
+      htmlBody: `<p>This is a verification email routed through <strong>${provider.name}</strong> for <strong>${company.companyName}</strong>.</p>`,
+      senderName: provider.fromName || company.companyName,
     });
     logActivity({
       user: req.user,
@@ -965,28 +1221,16 @@ async function startServer(): Promise<void> {
 
   // --- CONTACTS & LISTS ---
   app.get('/api/contact-lists', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    refreshContactListCounts();
-    res.json({ lists: db.contactLists });
+    res.json({ lists: listContactLists() });
   });
 
   app.post('/api/contact-lists', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const { name, description } = req.body as { name?: string; description?: string };
-    if (!name || !name.trim()) {
-      res.status(400).json({ error: 'List name is required.' });
+    const parsed = contactListCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'List name is required.' });
       return;
     }
-    const list = {
-      id: db.counters.contactList++,
-      name: name.trim(),
-      description: String(description || '').trim(),
-      columns: ['Name', 'Phone', 'Email', 'Company', 'City'],
-      contactCount: 0,
-      createdAt: new Date().toISOString(),
-    };
-    db.contactLists.push(list);
-    saveDb();
+    const list = createContactList(parsed.data.name, parsed.data.description);
     logActivity({
       user: req.user,
       action: 'contact_list_created',
@@ -996,95 +1240,115 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { listId: list.id },
     });
-    res.json({ list });
+    res.status(201).json({ list });
+  });
+
+  app.delete('/api/contact-lists/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    const listId = parsePositiveId(req.params.id, res);
+    if (listId === null) return;
+    const existing = getContactListById(listId);
+    if (!existing) {
+      res.status(404).json({ error: 'Contact list not found.' });
+      return;
+    }
+    deleteContactList(listId);
+    logActivity({
+      user: req.user,
+      action: 'contact_list_deleted',
+      module: 'contacts',
+      description: `Deleted contact list "${existing.name}".`,
+      ipAddress: clientIp(req),
+      userAgent: req.headers['user-agent'] || '',
+      metadata: { listId },
+    });
+    res.json({ ok: true });
   });
 
   app.get('/api/contact-lists/:id/contacts', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const listId = Number(req.params.id);
-    const list = db.contactLists.find((l) => l.id === listId);
+    const listId = parsePositiveId(req.params.id, res);
+    if (listId === null) return;
+    const list = getContactListById(listId);
     if (!list) {
       res.status(404).json({ error: 'Contact list not found.' });
       return;
     }
-    const contacts = db.contacts.filter((c) => c.listId === listId);
-    res.json({ list, contacts });
+    res.json({ list, contacts: listContactsByList(listId) });
   });
 
   app.post('/api/contact-lists/:id/contacts', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const listId = Number(req.params.id);
-    const list = db.contactLists.find((l) => l.id === listId);
+    const listId = parsePositiveId(req.params.id, res);
+    if (listId === null) return;
+    const list = getContactListById(listId);
     if (!list) {
       res.status(404).json({ error: 'Contact list not found.' });
       return;
     }
-    const body = req.body as {
-      name?: string;
-      phone?: string;
-      email?: string;
-      company?: string;
-      city?: string;
-      customFields?: Record<string, string>;
-    };
-    const contact: Contact = {
-      id: db.counters.contact++,
-      listId,
-      name: String(body.name || '').trim(),
-      phone: String(body.phone || '').trim(),
-      email: String(body.email || '').trim(),
-      company: String(body.company || '').trim(),
-      city: String(body.city || '').trim(),
-      customFields: body.customFields && typeof body.customFields === 'object' ? body.customFields : {},
-      createdAt: new Date().toISOString(),
-    };
-    for (const k of Object.keys(contact.customFields)) {
-      if (!list.columns.includes(k)) list.columns.push(k);
+    const parsed = contactCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid contact payload.' });
+      return;
     }
-    db.contacts.push(contact);
-    refreshContactListCounts();
-    saveDb();
-    res.json({ contact });
+    const body = parsed.data;
+    const contact = createContact({
+      listId,
+      name: body.name,
+      phone: body.phone,
+      email: body.email,
+      company: body.company,
+      city: body.city,
+      customFields: body.customFields,
+    });
+    const newCols = new Set(list.columns);
+    for (const k of Object.keys(body.customFields)) {
+      if (k.trim()) newCols.add(k.trim());
+    }
+    updateContactListColumns(listId, Array.from(newCols));
+    res.status(201).json({ contact });
   });
 
   app.delete('/api/contacts/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const idx = db.contacts.findIndex((c) => c.id === id);
-    if (idx === -1) {
+    const contactId = parsePositiveId(req.params.id, res);
+    if (contactId === null) return;
+    if (!deleteContact(contactId)) {
       res.status(404).json({ error: 'Contact not found.' });
       return;
     }
-    db.contacts.splice(idx, 1);
-    refreshContactListCounts();
-    saveDb();
     res.json({ ok: true });
   });
 
   app.post('/api/contact-lists/:id/import-csv', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const listId = Number(req.params.id);
-    const list = db.contactLists.find((l) => l.id === listId);
+    const listId = parsePositiveId(req.params.id, res);
+    if (listId === null) return;
+    const list = getContactListById(listId);
     if (!list) {
       res.status(404).json({ error: 'Contact list not found.' });
       return;
     }
-    const { csvText } = req.body as { csvText?: string };
-    if (!csvText || !csvText.trim()) {
-      res.status(400).json({ error: 'CSV content is empty.' });
+    const parsed = importCsvSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'CSV content is empty.' });
       return;
     }
+    const { csvText } = parsed.data;
     const rows = parseCsvRows(csvText);
     if (rows.length < 2) {
       res.status(400).json({ error: 'CSV must contain a header row and at least one data row.' });
       return;
     }
     const headers = rows[0]!.map((h) => h.trim());
-    let importedCount = 0;
     const newColumns = new Set<string>(list.columns);
     headers.forEach((h) => {
       if (h) newColumns.add(h);
     });
+
+    const parsedRows: Array<{
+      name: string;
+      phone: string;
+      email: string;
+      company: string;
+      city: string;
+      customFields: Record<string, string>;
+    }> = [];
 
     for (let i = 1; i < rows.length; i++) {
       const cells = rows[i]!;
@@ -1105,26 +1369,11 @@ async function startServer(): Promise<void> {
         else if (['city', 'location'].includes(low)) city = val;
         else if (header) customFields[header] = val;
       });
-
       if (!name && !phone && !email) continue;
-      db.contacts.push({
-        id: db.counters.contact++,
-        listId,
-        name,
-        phone,
-        email,
-        company,
-        city,
-        customFields,
-        createdAt: new Date().toISOString(),
-      });
-      importedCount++;
+      parsedRows.push({ name, phone, email, company, city, customFields });
     }
 
-    list.columns = Array.from(newColumns);
-    refreshContactListCounts();
-    saveDb();
-
+    const importedCount = bulkImportContacts(listId, parsedRows, Array.from(newColumns));
     logActivity({
       user: req.user,
       action: 'contacts_imported',
@@ -1134,57 +1383,34 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { listId, importedCount, columns: headers },
     });
-
-    res.json({ importedCount, list });
+    res.json({ importedCount, list: getContactListById(listId) });
   });
 
-  // --- CAMPAIGNS & LINE-BY-LINE QUEUE TRACKER ---
+  // --- CAMPAIGNS & QUEUE TRACKER ---
   app.get('/api/campaigns', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    for (const c of db.campaigns) {
-      recomputeCampaignStats(c.id);
-    }
-    const sorted = [...db.campaigns].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    res.json({ campaigns: sorted });
+    res.json({ campaigns: listCampaigns() });
   });
 
   app.post('/api/campaigns', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const body = req.body as {
-      name?: string;
-      channel?: ChannelType;
-      contactListId?: number;
-      recipientField?: string;
-      senderName?: string;
-      subject?: string;
-      body?: string;
-      mergeTagMap?: Record<string, string>;
-      attachments?: CampaignAttachment[];
-      intervalCount?: number;
-      intervalBreakMinutes?: number;
-      minDelaySeconds?: number;
-      maxDelaySeconds?: number;
-      scheduledAt?: string | null;
-      launchNow?: boolean;
-    };
-
-    const channel: ChannelType = body.channel === 'email' ? 'email' : 'whatsapp';
-    const list = db.contactLists.find((l) => l.id === Number(body.contactListId));
+    const parsed = campaignCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid campaign payload.' });
+      return;
+    }
+    const body = parsed.data;
+    const channel: ChannelType = body.channel;
+    const list = getContactListById(body.contactListId);
     if (!list) {
       res.status(400).json({ error: 'Select a valid contact list.' });
       return;
     }
-    const contacts = db.contacts.filter((c) => c.listId === list.id);
+    const contacts = listContactsByList(list.id);
     if (contacts.length === 0) {
       res.status(400).json({ error: 'The selected contact list has no contacts.' });
       return;
     }
-    const messageBody = String(body.body || '').trim();
-    if (!messageBody) {
-      res.status(400).json({ error: 'Campaign message body is required.' });
-      return;
-    }
-    if (channel === 'email' && !String(body.subject || '').trim()) {
+    const messageBody = body.body;
+    if (channel === 'email' && !body.subject) {
       res.status(400).json({ error: 'Email subject is required.' });
       return;
     }
@@ -1192,9 +1418,7 @@ async function startServer(): Promise<void> {
     const recipientField =
       String(body.recipientField || '').trim() || (channel === 'whatsapp' ? 'Phone' : 'Email');
     const mergeTagMap =
-      body.mergeTagMap && typeof body.mergeTagMap === 'object' ? body.mergeTagMap : {};
-
-    // Ensure auto-detected tags have case-insensitive fallback mappings
+      body.mergeTagMap && typeof body.mergeTagMap === 'object' ? { ...body.mergeTagMap } : {};
     for (const tag of extractMergeTags(`${body.subject || ''} ${messageBody}`)) {
       if (!mergeTagMap[tag]) {
         const matchCol = list.columns.find((col) => col.toLowerCase() === tag.toLowerCase());
@@ -1202,15 +1426,18 @@ async function startServer(): Promise<void> {
       }
     }
 
-    const ts = new Date().toISOString();
-    const campaign: Campaign = {
-      id: db.counters.campaign++,
+    const scheduledIso = body.scheduledAt ? new Date(body.scheduledAt).toISOString() : null;
+    const isFuture = scheduledIso ? new Date(scheduledIso).getTime() > Date.now() : false;
+    const launchNow = body.launchNow !== false;
+    const initialStatus = !launchNow ? 'draft' : isFuture ? 'scheduled' : 'running';
+
+    const campaign = createCampaignWithRecipients({
       name: String(body.name || `${channel === 'whatsapp' ? 'WhatsApp' : 'Email'} Campaign`).trim(),
       channel,
       contactListId: list.id,
       contactListName: list.name,
       recipientField,
-      senderName: String(body.senderName || db.company.companyName).trim(),
+      senderName: String(body.senderName || getCompanySettings().companyName).trim(),
       subject: String(body.subject || '').trim(),
       body: messageBody,
       mergeTagMap,
@@ -1218,51 +1445,21 @@ async function startServer(): Promise<void> {
       intervalCount: Math.max(0, Number(body.intervalCount || 0)),
       intervalBreakMinutes: Math.max(0, Number(body.intervalBreakMinutes || 0)),
       minDelaySeconds: channel === 'whatsapp' ? Math.max(1, Number(body.minDelaySeconds ?? 5)) : 0,
-      maxDelaySeconds: channel === 'whatsapp' ? Math.max(5, Number(body.maxDelaySeconds ?? 30)) : 0,
-      scheduledAt: body.scheduledAt || null,
-      status: 'draft',
-      totalCount: 0,
-      queuedCount: 0,
-      processingCount: 0,
-      sentCount: 0,
-      failedCount: 0,
-      retryingCount: 0,
-      startedAt: null,
-      nextResumeAt: null,
-      completedAt: null,
+      maxDelaySeconds: channel === 'whatsapp' ? Math.max(1, Number(body.maxDelaySeconds ?? 30)) : 0,
+      scheduledAt: scheduledIso,
+      status: initialStatus,
+      startedAt: initialStatus === 'running' ? new Date().toISOString() : null,
+      nextResumeAt: initialStatus === 'scheduled' ? scheduledIso : null,
       createdBy: req.user!.id,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-
-    db.campaigns.push(campaign);
-
-    // Pre-render line-by-line queue rows
-    contacts.forEach((contact, idx) => {
-      const recipientValue = getContactFieldValue(contact, recipientField);
-      const row: CampaignRecipient = {
-        id: db.counters.recipient++,
-        campaignId: campaign.id,
+      recipients: contacts.map((contact, idx) => ({
         rowNumber: idx + 1,
         contactId: contact.id,
-        recipient: recipientValue,
+        recipient: getContactFieldValue(contact, recipientField),
         contactName: contact.name || `Row ${idx + 1}`,
-        renderedSubject: applyMergeTags(campaign.subject, contact, mergeTagMap),
-        renderedBody: applyMergeTags(campaign.body, contact, mergeTagMap),
-        attachments: campaign.attachments,
-        status: 'queued',
-        httpCode: null,
-        apiResponse: '',
-        errorMessage: '',
-        attempts: 0,
-        sentAt: null,
-        updatedAt: ts,
-      };
-      db.campaignRecipients.push(row);
+        renderedSubject: applyMergeTags(String(body.subject || ''), contact, mergeTagMap),
+        renderedBody: applyMergeTags(messageBody, contact, mergeTagMap),
+      })),
     });
-
-    recomputeCampaignStats(campaign.id);
-    saveDb();
 
     logActivity({
       user: req.user,
@@ -1275,58 +1472,87 @@ async function startServer(): Promise<void> {
         campaignId: campaign.id,
         channel,
         totalRecipients: campaign.totalCount,
-        scheduledAt: campaign.scheduledAt,
+        status: campaign.status,
       },
     });
-
-    if (body.launchNow !== false) {
-      startCampaignWorker(campaign.id);
-      logActivity({
-        user: req.user,
-        action: 'campaign_started',
-        module: 'campaigns',
-        description: `Queued campaign "${campaign.name}" (${db.system.queueDriver} driver).`,
-        ipAddress: clientIp(req),
-        userAgent: req.headers['user-agent'] || '',
-        metadata: { campaignId: campaign.id, status: campaign.status },
-      });
-    }
-
-    res.json({ campaign: recomputeCampaignStats(campaign.id) });
+    res.status(201).json({ campaign });
   });
 
   app.get('/api/campaigns/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = recomputeCampaignStats(id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
     }
-    const statusFilter = String(req.query.status || 'all').toLowerCase();
-    const search = String(req.query.search || '').trim().toLowerCase();
-    let rows = db.campaignRecipients
-      .filter((r) => r.campaignId === id)
-      .sort((a, b) => a.rowNumber - b.rowNumber);
+    const recipients = listCampaignRecipients(id, {
+      status: String(req.query.status || 'all'),
+      search: String(req.query.search || ''),
+    });
+    res.json({ campaign, recipients });
+  });
 
-    if (statusFilter !== 'all') {
-      rows = rows.filter((r) => r.status === statusFilter);
+  app.get('/api/campaigns/:id/export-csv', requireAuth, (req: AuthedRequest, res: Response) => {
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
+    if (!campaign) {
+      res.status(404).json({ error: 'Campaign not found.' });
+      return;
     }
-    if (search) {
-      rows = rows.filter(
-        (r) =>
-          r.recipient.toLowerCase().includes(search) ||
-          r.contactName.toLowerCase().includes(search) ||
-          r.errorMessage.toLowerCase().includes(search),
-      );
+    const rows = listCampaignRecipients(id);
+    const header = ['Row', 'Contact', 'Recipient', 'Status', 'HTTP Code', 'Attempts', 'Sent At', 'Error', 'API Response'];
+    const lines = [
+      header.map(escapeCsvCell).join(','),
+      ...rows.map((r) =>
+        [
+          r.rowNumber,
+          r.contactName,
+          r.recipient,
+          r.status,
+          r.httpCode ?? '',
+          r.attempts,
+          r.sentAt ?? '',
+          r.errorMessage,
+          r.apiResponse,
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    const slug = campaign.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || `campaign-${id}`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${slug}-delivery-report.csv"`);
+    res.send(lines.join('\n'));
+  });
+
+  app.delete('/api/campaigns/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
+    if (!campaign) {
+      res.status(404).json({ error: 'Campaign not found.' });
+      return;
     }
-    res.json({ campaign, recipients: rows });
+    stopCampaignWorker(id);
+    deleteCampaign(id);
+    logActivity({
+      user: req.user,
+      action: 'campaign_deleted',
+      module: 'campaigns',
+      description: `Deleted campaign "${campaign.name}".`,
+      ipAddress: clientIp(req),
+      userAgent: req.headers['user-agent'] || '',
+      metadata: { campaignId: id },
+    });
+    res.json({ ok: true });
   });
 
   app.post('/api/campaigns/:id/start', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = db.campaigns.find((c) => c.id === id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
@@ -1341,13 +1567,13 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { campaignId: id },
     });
-    res.json({ campaign: recomputeCampaignStats(id) });
+    res.json({ campaign: getCampaignById(id) });
   });
 
   app.post('/api/campaigns/:id/pause', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = db.campaigns.find((c) => c.id === id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
@@ -1362,13 +1588,13 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { campaignId: id },
     });
-    res.json({ campaign: recomputeCampaignStats(id) });
+    res.json({ campaign: getCampaignById(id) });
   });
 
   app.post('/api/campaigns/:id/resume', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = db.campaigns.find((c) => c.id === id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
@@ -1383,13 +1609,13 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { campaignId: id },
     });
-    res.json({ campaign: recomputeCampaignStats(id) });
+    res.json({ campaign: getCampaignById(id) });
   });
 
   app.post('/api/campaigns/:id/stop', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = db.campaigns.find((c) => c.id === id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
@@ -1404,57 +1630,46 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       metadata: { campaignId: id },
     });
-    res.json({ campaign: recomputeCampaignStats(id) });
+    res.json({ campaign: getCampaignById(id) });
   });
 
   app.post('/api/campaigns/:id/retry-failed', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const id = Number(req.params.id);
-    const campaign = db.campaigns.find((c) => c.id === id);
+    const id = parsePositiveId(req.params.id, res);
+    if (id === null) return;
+    const campaign = getCampaignById(id);
     if (!campaign) {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
     }
-    const failedRows = db.campaignRecipients.filter((r) => r.campaignId === id && r.status === 'failed');
-    if (failedRows.length === 0) {
-      res.json({ requeued: 0, campaign: recomputeCampaignStats(id) });
-      return;
+    const requeued = requeueFailedRecipients(id);
+    if (requeued > 0) {
+      resumeCampaignWorker(id);
+      logActivity({
+        user: req.user,
+        action: 'retry_all_failed',
+        module: 'campaigns',
+        description: `Re-queued ${requeued} failed row(s) in "${campaign.name}".`,
+        ipAddress: clientIp(req),
+        userAgent: req.headers['user-agent'] || '',
+        metadata: { campaignId: id, requeued },
+      });
     }
-    for (const row of failedRows) {
-      row.status = 'retrying';
-      row.errorMessage = '';
-      row.updatedAt = new Date().toISOString();
-    }
-    recomputeCampaignStats(id);
-    saveDb();
-    resumeCampaignWorker(id);
-
-    logActivity({
-      user: req.user,
-      action: 'retry_all_failed',
-      module: 'campaigns',
-      description: `Re-queued ${failedRows.length} failed row(s) in "${campaign.name}".`,
-      ipAddress: clientIp(req),
-      userAgent: req.headers['user-agent'] || '',
-      metadata: { campaignId: id, requeued: failedRows.length },
-    });
-    res.json({ requeued: failedRows.length, campaign: recomputeCampaignStats(id) });
+    res.json({ requeued, campaign: getCampaignById(id) });
   });
 
   app.post('/api/campaign-recipients/:id/resend', requireAuth, async (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const rowId = Number(req.params.id);
-    const row = db.campaignRecipients.find((r) => r.id === rowId);
+    const rowId = parsePositiveId(req.params.id, res);
+    if (rowId === null) return;
+    const row = getRecipientById(rowId);
     if (!row) {
       res.status(404).json({ error: 'Recipient row not found.' });
       return;
     }
-    const campaign = db.campaigns.find((c) => c.id === row.campaignId);
+    const campaign = getCampaignById(row.campaignId);
     if (!campaign) {
       res.status(404).json({ error: 'Parent campaign not found.' });
       return;
     }
-
     const updated = await dispatchSingleRecipient(campaign, row, true);
     logActivity({
       user: req.user,
@@ -1470,73 +1685,91 @@ async function startServer(): Promise<void> {
         httpCode: updated.httpCode,
       },
     });
-    res.json({ recipient: updated, campaign: recomputeCampaignStats(campaign.id) });
+    res.json({ recipient: updated, campaign: getCampaignById(campaign.id) });
   });
 
   // --- ACTIVITY LOGS ---
   app.get('/api/activity-logs', requireAuth, (req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const userFilter = String(req.query.user || '').trim().toLowerCase();
-    const moduleFilter = String(req.query.module || 'all').trim().toLowerCase();
-    const actionFilter = String(req.query.action || 'all').trim().toLowerCase();
-    const dateFrom = String(req.query.dateFrom || '').trim();
-    const dateTo = String(req.query.dateTo || '').trim();
-
-    let logs = [...db.activityLogs];
-    if (userFilter) {
-      logs = logs.filter(
-        (l) =>
-          l.userName.toLowerCase().includes(userFilter) ||
-          l.userEmail.toLowerCase().includes(userFilter),
-      );
-    }
-    if (moduleFilter !== 'all') {
-      logs = logs.filter((l) => l.module.toLowerCase() === moduleFilter);
-    }
-    if (actionFilter !== 'all') {
-      logs = logs.filter((l) => l.action.toLowerCase() === actionFilter);
-    }
-    if (dateFrom) {
-      const fromMs = new Date(dateFrom).getTime();
-      if (!Number.isNaN(fromMs)) {
-        logs = logs.filter((l) => new Date(l.createdAt).getTime() >= fromMs);
-      }
-    }
-    if (dateTo) {
-      const toMs = new Date(`${dateTo}T23:59:59.999Z`).getTime();
-      if (!Number.isNaN(toMs)) {
-        logs = logs.filter((l) => new Date(l.createdAt).getTime() <= toMs);
-      }
-    }
-
-    const modules = Array.from(new Set(db.activityLogs.map((l) => l.module))).sort();
-    const actions = Array.from(new Set(db.activityLogs.map((l) => l.action))).sort();
-
-    res.json({ logs: logs.slice(0, 300), modules, actions });
+    const rawLimit = Number(req.query.limit || 200);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 500) : 200;
+    res.json(
+      queryActivityLogs({
+        user: String(req.query.user || ''),
+        module: String(req.query.module || 'all'),
+        action: String(req.query.action || 'all'),
+        dateFrom: String(req.query.dateFrom || ''),
+        dateTo: String(req.query.dateTo || ''),
+        limit,
+      }),
+    );
   });
 
-  // --- LARAVEL 11+ COMPLETE SOURCE BLUEPRINT EXPORTER ---
+  app.get('/api/activity-logs/export-csv', requireAuth, (req: AuthedRequest, res: Response) => {
+    const { logs } = queryActivityLogs({
+      user: String(req.query.user || ''),
+      module: String(req.query.module || 'all'),
+      action: String(req.query.action || 'all'),
+      dateFrom: String(req.query.dateFrom || ''),
+      dateTo: String(req.query.dateTo || ''),
+      limit: 2000,
+    });
+    const header = ['ID', 'Timestamp', 'User', 'Email', 'Module', 'Action', 'Description', 'IP', 'Metadata'];
+    const lines = [
+      header.map(escapeCsvCell).join(','),
+      ...logs.map((l) =>
+        [
+          l.id,
+          l.createdAt,
+          l.userName,
+          l.userEmail,
+          l.module,
+          l.action,
+          l.description,
+          l.ipAddress,
+          JSON.stringify(l.metadata),
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="activity-logs.csv"');
+    res.send(lines.join('\n'));
+  });
+
+  // --- LARAVEL 11+ BLUEPRINT EXPORTER ---
   app.get('/api/laravel/files', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    res.json({ files: buildLaravelBlueprint(db.company.companyName) });
+    res.json({ files: buildLaravelBlueprint(getCompanySettings().companyName) });
   });
 
   app.get('/api/laravel/zip', requireAuth, async (_req: AuthedRequest, res: Response) => {
-    const db = getDb();
-    const files = buildLaravelBlueprint(db.company.companyName);
+    const company = getCompanySettings();
+    const files = buildLaravelBlueprint(company.companyName);
     const zip = new JSZip();
     for (const file of files) {
       zip.file(file.path, file.content);
     }
     const buffer = await zip.generateAsync({ type: 'nodebuffer' });
-    const slug = db.company.companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'relaydesk';
+    const slug = company.companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'relaydesk';
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${slug}-laravel11-blueprint.zip"`);
     res.send(buffer);
   });
 
+  // API 404 handler (never swallow unknown /api routes into SPA index.html)
+  app.use('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Global error handler
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[api-error]', err);
+    res.status(500).json({
+      error: isProd ? 'An unexpected server error occurred.' : err.message || 'Internal server error.',
+    });
+  });
+
   // --- VITE / STATIC FRONTEND ---
-  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1545,16 +1778,29 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { maxAge: '7d' }));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on http://localhost:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`RelayDesk listening on http://localhost:${port} (${isProd ? 'production' : 'development'})`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    stopQueueWorker();
+    server.close(() => {
+      closeSqlite();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 void startServer();

@@ -66,7 +66,7 @@ export interface AppearanceSettings {
 }
 
 export interface SystemConfigPublic {
-  dbDriver: 'mysql' | 'builtin';
+  dbDriver: 'sqlite' | 'mysql';
   dbHost: string;
   dbPort: string;
   dbName: string;
@@ -77,7 +77,29 @@ export interface SystemConfigPublic {
   redisPort: string;
   redisDb: string;
   appKeyConfigured: boolean;
+  encryptionKeyConfigured: boolean;
   envBootstrapped: boolean;
+}
+
+export interface SystemHealthInfo {
+  status: 'ok' | 'degraded';
+  databaseEngine: string;
+  schemaVersion: number;
+  uptimeSeconds: number;
+  nodeVersion: string;
+  encryptionKeyConfigured: boolean;
+  activeSessions: number;
+  queueStats: {
+    queued: number;
+    retrying: number;
+    processing: number;
+    failed: number;
+    sent: number;
+  };
+  memoryMb: {
+    rss: number;
+    heapUsed: number;
+  };
 }
 
 export interface WhatsAppProviderPublic {
@@ -167,7 +189,7 @@ export interface Campaign {
   startedAt: string | null;
   nextResumeAt: string | null;
   completedAt: string | null;
-  createdBy: number;
+  createdBy: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -187,6 +209,8 @@ export interface CampaignRecipient {
   apiResponse: string;
   errorMessage: string;
   attempts: number;
+  maxAttempts: number;
+  availableAt: string | null;
   sentAt: string | null;
   updatedAt: string;
 }

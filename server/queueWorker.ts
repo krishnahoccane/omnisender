@@ -1,88 +1,141 @@
+import crypto from 'node:crypto';
 import type { Campaign, CampaignRecipient } from '../src/shared/types.ts';
+import { getSqlite } from './db.ts';
 import { dispatchEmail, dispatchWebglitWhatsApp } from './dispatchers.ts';
-import { getDb, logActivity, recomputeCampaignStats, saveDb } from './store.ts';
+import {
+  getActiveEmailProvider,
+  getActiveWhatsAppProvider,
+  getCampaignById,
+  getRecipientById,
+  logActivity,
+  updateCampaignState,
+  updateRecipientRecord,
+} from './store.ts';
 
-const campaignTimers = new Map<number, ReturnType<typeof setTimeout>>();
-const processingCampaigns = new Set<number>();
-const batchCounters = new Map<number, number>();
+const WORKER_ID = `worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+const POLL_INTERVAL_MS = 1000;
+const campaignBatchCounters = new Map<number, number>();
+const campaignNextSlotMs = new Map<number, number>();
 
-export function stopCampaignTimer(campaignId: number): void {
-  const existing = campaignTimers.get(campaignId);
-  if (existing) {
-    clearTimeout(existing);
-    campaignTimers.delete(campaignId);
+let workerTimer: ReturnType<typeof setInterval> | null = null;
+let tickActive = false;
+
+export function recoverStuckProcessingRows(): number {
+  const ts = new Date().toISOString();
+  const res = getSqlite()
+    .prepare(
+      `UPDATE campaign_recipients
+       SET status = 'queued', locked_at = NULL, locked_by = NULL, updated_at = ?
+       WHERE status = 'processing'`,
+    )
+    .run(ts);
+  return res.changes;
+}
+
+function promoteDueScheduledCampaigns(): void {
+  const nowIso = new Date().toISOString();
+  const db = getSqlite();
+  const due = db
+    .prepare(
+      `SELECT id, name FROM campaigns
+       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?`,
+    )
+    .all(nowIso) as Array<{ id: number; name: string }>;
+
+  for (const row of due) {
+    updateCampaignState(row.id, {
+      status: 'running',
+      startedAt: nowIso,
+      nextResumeAt: null,
+    });
+    logActivity({
+      action: 'campaign_started',
+      module: 'campaigns',
+      description: `Scheduled campaign "${row.name}" started automatically.`,
+      metadata: { campaignId: row.id },
+    });
   }
 }
 
-export function scheduleNextTick(campaignId: number, delayMs: number): void {
-  stopCampaignTimer(campaignId);
-  const timer = setTimeout(() => {
-    void processNextRecipient(campaignId);
-  }, Math.max(150, delayMs));
-  campaignTimers.set(campaignId, timer);
-}
+function finalizeCompletedCampaigns(): void {
+  const db = getSqlite();
+  const running = db
+    .prepare(`SELECT id, name FROM campaigns WHERE status = 'running'`)
+    .all() as Array<{ id: number; name: string }>;
 
-export function startCampaignWorker(campaignId: number): void {
-  const db = getDb();
-  const campaign = db.campaigns.find((c) => c.id === campaignId);
-  if (!campaign) return;
+  for (const row of running) {
+    const remaining = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c FROM campaign_recipients
+           WHERE campaign_id = ? AND status IN ('queued', 'retrying', 'processing')`,
+        )
+        .get(row.id) as { c: number }
+    ).c;
 
-  if (campaign.scheduledAt) {
-    const targetMs = new Date(campaign.scheduledAt).getTime();
-    if (!Number.isNaN(targetMs) && targetMs > Date.now()) {
-      campaign.status = 'scheduled';
-      campaign.nextResumeAt = new Date(targetMs).toISOString();
-      recomputeCampaignStats(campaignId);
-      saveDb();
-      scheduleNextTick(campaignId, Math.min(targetMs - Date.now(), 2147483640));
-      return;
+    if (remaining === 0) {
+      const completedAt = new Date().toISOString();
+      updateCampaignState(row.id, {
+        status: 'completed',
+        nextResumeAt: null,
+        completedAt,
+      });
+      campaignBatchCounters.delete(row.id);
+      campaignNextSlotMs.delete(row.id);
+      const summary = getCampaignById(row.id);
+      logActivity({
+        action: 'campaign_completed',
+        module: 'campaigns',
+        description: `Campaign "${row.name}" completed (${summary?.sentCount ?? 0} sent, ${summary?.failedCount ?? 0} failed).`,
+        metadata: {
+          campaignId: row.id,
+          sent: summary?.sentCount ?? 0,
+          failed: summary?.failedCount ?? 0,
+        },
+      });
     }
   }
-
-  campaign.status = 'running';
-  if (!campaign.startedAt) {
-    campaign.startedAt = new Date().toISOString();
-  }
-  campaign.nextResumeAt = null;
-  batchCounters.set(campaignId, 0);
-  recomputeCampaignStats(campaignId);
-  saveDb();
-  scheduleNextTick(campaignId, 250);
 }
 
-export function pauseCampaignWorker(campaignId: number): void {
-  stopCampaignTimer(campaignId);
-  const db = getDb();
-  const campaign = db.campaigns.find((c) => c.id === campaignId);
-  if (!campaign) return;
-  campaign.status = 'paused';
-  campaign.nextResumeAt = null;
-  recomputeCampaignStats(campaignId);
-  saveDb();
-}
+function claimNextDueRecipient(): { recipientId: number; campaignId: number } | null {
+  const db = getSqlite();
+  const nowIso = new Date().toISOString();
 
-export function resumeCampaignWorker(campaignId: number): void {
-  const db = getDb();
-  const campaign = db.campaigns.find((c) => c.id === campaignId);
-  if (!campaign) return;
-  campaign.status = 'running';
-  campaign.nextResumeAt = null;
-  if (!campaign.startedAt) campaign.startedAt = new Date().toISOString();
-  batchCounters.set(campaignId, 0);
-  recomputeCampaignStats(campaignId);
-  saveDb();
-  scheduleNextTick(campaignId, 250);
-}
+  const claimTx = db.transaction(() => {
+    const candidates = db
+      .prepare(
+        `SELECT r.id, r.campaign_id
+         FROM campaign_recipients r
+         JOIN campaigns c ON c.id = r.campaign_id
+         WHERE c.status = 'running'
+           AND r.status IN ('queued', 'retrying')
+           AND (r.available_at IS NULL OR r.available_at <= ?)
+         ORDER BY r.campaign_id ASC, r.row_number ASC
+         LIMIT 20`,
+      )
+      .all(nowIso) as Array<{ id: number; campaign_id: number }>;
 
-export function stopCampaignWorker(campaignId: number): void {
-  stopCampaignTimer(campaignId);
-  const db = getDb();
-  const campaign = db.campaigns.find((c) => c.id === campaignId);
-  if (!campaign) return;
-  campaign.status = 'stopped';
-  campaign.nextResumeAt = null;
-  recomputeCampaignStats(campaignId);
-  saveDb();
+    const nowMs = Date.now();
+    for (const cand of candidates) {
+      const nextSlot = campaignNextSlotMs.get(cand.campaign_id) ?? 0;
+      if (nextSlot > nowMs) continue;
+
+      const updated = db
+        .prepare(
+          `UPDATE campaign_recipients
+           SET status = 'processing', locked_at = ?, locked_by = ?, attempts = attempts + 1, updated_at = ?
+           WHERE id = ? AND status IN ('queued', 'retrying')`,
+        )
+        .run(nowIso, WORKER_ID, nowIso, cand.id);
+
+      if (updated.changes === 1) {
+        return { recipientId: cand.id, campaignId: cand.campaign_id };
+      }
+    }
+    return null;
+  });
+
+  return claimTx.immediate();
 }
 
 export async function dispatchSingleRecipient(
@@ -90,36 +143,41 @@ export async function dispatchSingleRecipient(
   row: CampaignRecipient,
   isManualResend: boolean,
 ): Promise<CampaignRecipient> {
-  const db = getDb();
-  row.status = isManualResend ? 'retrying' : 'processing';
-  row.attempts += 1;
-  row.updatedAt = new Date().toISOString();
-  recomputeCampaignStats(campaign.id);
-  saveDb();
+  const nextAttempts = isManualResend ? row.attempts + 1 : row.attempts;
+  if (isManualResend) {
+    updateRecipientRecord(row.id, {
+      status: 'processing',
+      attempts: nextAttempts,
+      lockedAt: new Date().toISOString(),
+      lockedBy: WORKER_ID,
+    });
+  }
 
+  const latestRow = getRecipientById(row.id) ?? row;
   let result;
+
   if (campaign.channel === 'whatsapp') {
-    const provider =
-      db.whatsappProviders.find((p) => p.isActive) ?? db.whatsappProviders[0];
+    const provider = getActiveWhatsAppProvider();
     if (!provider) {
       result = {
         ok: false,
         httpCode: 500,
         apiResponse: '',
-        errorMessage: 'No WhatsApp provider configured.',
+        errorMessage: 'No active WhatsApp provider configured.',
         mode: 'sandbox' as const,
+        retryable: false,
       };
     } else {
-      const firstFile = row.attachments.find((a) => !a.isInline)?.publicUrl;
+      const firstFile = latestRow.attachments.find((a) => !a.isInline)?.publicUrl;
       result = await dispatchWebglitWhatsApp(provider, {
-        to: row.recipient,
-        message: row.renderedBody,
+        to: latestRow.recipient,
+        message: latestRow.renderedBody,
         fileUrl: firstFile,
-        attachments: row.attachments,
+        attachments: latestRow.attachments,
       });
     }
   } else {
-    const provider = db.emailProviders.find((p) => p.isActive);
+    const provider = getActiveEmailProvider();
     if (!provider) {
       result = {
         ok: false,
@@ -127,167 +185,199 @@ export async function dispatchSingleRecipient(
         apiResponse: '',
         errorMessage: 'No active email provider configured.',
         mode: 'sandbox' as const,
+        retryable: false,
       };
     } else {
       result = await dispatchEmail(provider, {
-        to: row.recipient,
-        subject: row.renderedSubject,
-        htmlBody: row.renderedBody,
+        to: latestRow.recipient,
+        subject: latestRow.renderedSubject,
+        htmlBody: latestRow.renderedBody,
         senderName: campaign.senderName,
-        attachments: row.attachments,
+        attachments: latestRow.attachments,
       });
     }
   }
 
-  row.status = result.ok ? 'sent' : 'failed';
-  row.httpCode = result.httpCode || null;
-  row.apiResponse = result.apiResponse;
-  row.errorMessage = result.errorMessage;
+  const nowIso = new Date().toISOString();
   if (result.ok) {
-    row.sentAt = new Date().toISOString();
+    return updateRecipientRecord(row.id, {
+      status: 'sent',
+      httpCode: result.httpCode || null,
+      apiResponse: result.apiResponse,
+      errorMessage: '',
+      lockedAt: null,
+      lockedBy: null,
+      sentAt: nowIso,
+    })!;
   }
-  row.updatedAt = new Date().toISOString();
-  recomputeCampaignStats(campaign.id);
-  saveDb();
 
-  if (!result.ok) {
+  // Automatic exponential backoff retry for transient failures on queued runs
+  const canAutoRetry =
+    !isManualResend && result.retryable && latestRow.attempts < latestRow.maxAttempts;
+
+  if (canAutoRetry) {
+    const backoffSeconds = latestRow.attempts === 1 ? 15 : 45;
+    const retryAt = new Date(Date.now() + backoffSeconds * 1000).toISOString();
+    const updated = updateRecipientRecord(row.id, {
+      status: 'retrying',
+      httpCode: result.httpCode || null,
+      apiResponse: result.apiResponse,
+      errorMessage: `${result.errorMessage} (retry scheduled in ${backoffSeconds}s)`,
+      availableAt: retryAt,
+      lockedAt: null,
+      lockedBy: null,
+    })!;
     logActivity({
-      action: 'send_failed',
+      action: 'send_retry_scheduled',
       module: 'campaigns',
-      description: `Failed to deliver ${campaign.channel} row #${row.rowNumber} (${row.recipient}) in "${campaign.name}".`,
-      metadata: {
-        campaignId: campaign.id,
-        recipientId: row.id,
-        httpCode: result.httpCode,
-        error: result.errorMessage,
-      },
+      description: `Scheduled retry #${latestRow.attempts + 1} for row #${row.rowNumber} (${row.recipient}) in "${campaign.name}".`,
+      metadata: { campaignId: campaign.id, recipientId: row.id, retryAt, httpCode: result.httpCode },
     });
+    return updated;
   }
 
-  return row;
+  const failed = updateRecipientRecord(row.id, {
+    status: 'failed',
+    httpCode: result.httpCode || null,
+    apiResponse: result.apiResponse,
+    errorMessage: result.errorMessage,
+    lockedAt: null,
+    lockedBy: null,
+  })!;
+
+  logActivity({
+    action: 'send_failed',
+    module: 'campaigns',
+    description: `Failed to deliver ${campaign.channel} row #${row.rowNumber} (${row.recipient}) in "${campaign.name}".`,
+    metadata: {
+      campaignId: campaign.id,
+      recipientId: row.id,
+      httpCode: result.httpCode,
+      error: result.errorMessage,
+    },
+  });
+
+  return failed;
 }
 
-async function processNextRecipient(campaignId: number): Promise<void> {
-  if (processingCampaigns.has(campaignId)) return;
-  processingCampaigns.add(campaignId);
+function scheduleNextCampaignDelay(campaign: Campaign): void {
+  const sentInBatch = (campaignBatchCounters.get(campaign.id) ?? 0) + 1;
+  campaignBatchCounters.set(campaign.id, sentInBatch);
 
-  try {
-    const db = getDb();
-    const campaign = db.campaigns.find((c) => c.id === campaignId);
-    if (!campaign) return;
-    if (campaign.status !== 'running' && campaign.status !== 'scheduled') return;
+  if (
+    campaign.intervalCount > 0 &&
+    campaign.intervalBreakMinutes > 0 &&
+    sentInBatch >= campaign.intervalCount
+  ) {
+    campaignBatchCounters.set(campaign.id, 0);
+    const breakMs = campaign.intervalBreakMinutes * 60 * 1000;
+    const nextMs = Date.now() + breakMs;
+    campaignNextSlotMs.set(campaign.id, nextMs);
+    updateCampaignState(campaign.id, { nextResumeAt: new Date(nextMs).toISOString() });
+    return;
+  }
 
-    if (campaign.status === 'scheduled') {
-      if (campaign.scheduledAt && new Date(campaign.scheduledAt).getTime() > Date.now()) {
-        scheduleNextTick(
-          campaignId,
-          Math.min(new Date(campaign.scheduledAt).getTime() - Date.now(), 2147483640),
-        );
-        return;
-      }
-      campaign.status = 'running';
-      campaign.startedAt = new Date().toISOString();
-      campaign.nextResumeAt = null;
-      saveDb();
-    }
-
-    const nextRow = db.campaignRecipients
-      .filter((r) => r.campaignId === campaignId && (r.status === 'queued' || r.status === 'retrying'))
-      .sort((a, b) => a.rowNumber - b.rowNumber)[0];
-
-    if (!nextRow) {
-      campaign.status = 'completed';
-      campaign.completedAt = new Date().toISOString();
-      campaign.nextResumeAt = null;
-      recomputeCampaignStats(campaignId);
-      saveDb();
-      logActivity({
-        action: 'campaign_completed',
-        module: 'campaigns',
-        description: `Campaign "${campaign.name}" completed (${campaign.sentCount} sent, ${campaign.failedCount} failed).`,
-        metadata: {
-          campaignId: campaign.id,
-          sent: campaign.sentCount,
-          failed: campaign.failedCount,
-        },
-      });
-      return;
-    }
-
-    await dispatchSingleRecipient(campaign, nextRow, nextRow.status === 'retrying');
-
-    // Re-read status in case user clicked Pause/Stop during dispatch
-    const refreshed = db.campaigns.find((c) => c.id === campaignId);
-    if (!refreshed || refreshed.status !== 'running') return;
-
-    const remaining = db.campaignRecipients.some(
-      (r) => r.campaignId === campaignId && (r.status === 'queued' || r.status === 'retrying'),
-    );
-    if (!remaining) {
-      refreshed.status = 'completed';
-      refreshed.completedAt = new Date().toISOString();
-      refreshed.nextResumeAt = null;
-      recomputeCampaignStats(campaignId);
-      saveDb();
-      return;
-    }
-
-    const sentInBatch = (batchCounters.get(campaignId) ?? 0) + 1;
-    batchCounters.set(campaignId, sentInBatch);
-
-    // Check interval break
-    if (
-      refreshed.intervalCount > 0 &&
-      refreshed.intervalBreakMinutes > 0 &&
-      sentInBatch >= refreshed.intervalCount
-    ) {
-      batchCounters.set(campaignId, 0);
-      const breakMs = refreshed.intervalBreakMinutes * 60 * 1000;
-      refreshed.nextResumeAt = new Date(Date.now() + breakMs).toISOString();
-      saveDb();
-      scheduleNextTick(campaignId, Math.min(breakMs, 2147483640));
-      return;
-    }
-
-    // Calculate anti-ban gap for WhatsApp (respect sandbox fast speed if in sandbox mode)
-    let delayMs = 250;
-    if (refreshed.channel === 'whatsapp') {
-      const waProvider = db.whatsappProviders.find((p) => p.isActive) ?? db.whatsappProviders[0];
-      const minS = Math.max(0, refreshed.minDelaySeconds);
-      const maxS = Math.max(minS, refreshed.maxDelaySeconds);
-      if (waProvider?.deliveryMode === 'sandbox') {
-        // Quick interactive preview timing in sandbox (1.2s–2.2s) while showing configured range
-        delayMs = 1200 + Math.floor(Math.random() * 1000);
-      } else {
-        const randSec = minS + Math.floor(Math.random() * (maxS - minS + 1));
-        delayMs = randSec * 1000;
-      }
+  let delayMs = 250;
+  if (campaign.channel === 'whatsapp') {
+    const waProvider = getActiveWhatsAppProvider();
+    if (waProvider?.deliveryMode === 'sandbox') {
+      delayMs = 900 + Math.floor(Math.random() * 800);
     } else {
-      // Email: zero random gap by default
-      delayMs = 350;
+      const minS = Math.max(1, campaign.minDelaySeconds);
+      const maxS = Math.max(minS, campaign.maxDelaySeconds);
+      delayMs = (minS + Math.floor(Math.random() * (maxS - minS + 1))) * 1000;
     }
-
-    refreshed.nextResumeAt = delayMs >= 1000 ? new Date(Date.now() + delayMs).toISOString() : null;
-    saveDb();
-    scheduleNextTick(campaignId, delayMs);
-  } finally {
-    processingCampaigns.delete(campaignId);
   }
+
+  const nextMs = Date.now() + delayMs;
+  campaignNextSlotMs.set(campaign.id, nextMs);
+  updateCampaignState(campaign.id, {
+    nextResumeAt: delayMs >= 1500 ? new Date(nextMs).toISOString() : null,
+  });
 }
 
-export function resumeRunningCampaignsOnBoot(): void {
-  const db = getDb();
-  for (const campaign of db.campaigns) {
-    if (campaign.status === 'running' || campaign.status === 'scheduled') {
-      // Reset any stranded processing rows back to queued
-      for (const row of db.campaignRecipients) {
-        if (row.campaignId === campaign.id && row.status === 'processing') {
-          row.status = 'queued';
+async function runWorkerTick(): Promise<void> {
+  if (tickActive) return;
+  tickActive = true;
+  try {
+    promoteDueScheduledCampaigns();
+    const claim = claimNextDueRecipient();
+    if (claim) {
+      const campaign = getCampaignById(claim.campaignId);
+      const row = getRecipientById(claim.recipientId);
+      if (campaign && row && campaign.status === 'running') {
+        await dispatchSingleRecipient(campaign, row, false);
+        const refreshed = getCampaignById(claim.campaignId);
+        if (refreshed && refreshed.status === 'running') {
+          scheduleNextCampaignDelay(refreshed);
         }
       }
-      recomputeCampaignStats(campaign.id);
-      scheduleNextTick(campaign.id, 1500);
     }
+    finalizeCompletedCampaigns();
+  } catch (err) {
+    console.error('[queue-worker] tick error:', err);
+  } finally {
+    tickActive = false;
   }
-  saveDb();
+}
+
+export function startQueueWorker(): void {
+  recoverStuckProcessingRows();
+  if (workerTimer) return;
+  workerTimer = setInterval(() => {
+    void runWorkerTick();
+  }, POLL_INTERVAL_MS);
+}
+
+export function stopQueueWorker(): void {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+  recoverStuckProcessingRows();
+}
+
+export function startCampaignWorker(campaignId: number): void {
+  const campaign = getCampaignById(campaignId);
+  if (!campaign) return;
+  const nowIso = new Date().toISOString();
+  if (campaign.scheduledAt && new Date(campaign.scheduledAt).getTime() > Date.now()) {
+    updateCampaignState(campaignId, {
+      status: 'scheduled',
+      nextResumeAt: new Date(campaign.scheduledAt).toISOString(),
+    });
+    return;
+  }
+  campaignBatchCounters.set(campaignId, 0);
+  campaignNextSlotMs.delete(campaignId);
+  updateCampaignState(campaignId, {
+    status: 'running',
+    startedAt: campaign.startedAt ?? nowIso,
+    nextResumeAt: null,
+    completedAt: null,
+  });
+}
+
+export function pauseCampaignWorker(campaignId: number): void {
+  campaignNextSlotMs.delete(campaignId);
+  updateCampaignState(campaignId, { status: 'paused', nextResumeAt: null });
+}
+
+export function resumeCampaignWorker(campaignId: number): void {
+  const campaign = getCampaignById(campaignId);
+  if (!campaign) return;
+  campaignBatchCounters.set(campaignId, 0);
+  campaignNextSlotMs.delete(campaignId);
+  updateCampaignState(campaignId, {
+    status: 'running',
+    startedAt: campaign.startedAt ?? new Date().toISOString(),
+    nextResumeAt: null,
+    completedAt: null,
+  });
+}
+
+export function stopCampaignWorker(campaignId: number): void {
+  campaignBatchCounters.delete(campaignId);
+  campaignNextSlotMs.delete(campaignId);
+  updateCampaignState(campaignId, { status: 'stopped', nextResumeAt: null });
 }

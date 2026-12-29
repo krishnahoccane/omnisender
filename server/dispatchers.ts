@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
+import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import nodemailer from 'nodemailer';
 import type { CampaignAttachment } from '../src/shared/types.ts';
+import { UPLOADS_DIR } from './db.ts';
 import type { StoredEmailProvider, StoredWhatsAppProvider } from './store.ts';
 
 export interface DispatchResult {
@@ -10,6 +14,7 @@ export interface DispatchResult {
   apiResponse: string;
   errorMessage: string;
   mode: 'live' | 'sandbox';
+  retryable: boolean;
 }
 
 export interface InlineCidPart {
@@ -17,6 +22,17 @@ export interface InlineCidPart {
   mimeType: string;
   base64Content: string;
   filename: string;
+}
+
+interface DiskAttachment {
+  filename: string;
+  mimeType: string;
+  buffer: Buffer;
+  base64: string;
+}
+
+export function isRetryableHttpCode(code: number): boolean {
+  return code === 0 || code === 408 || code === 425 || code === 429 || (code >= 500 && code <= 599);
 }
 
 export function isPrivateOrLoopbackHost(hostname: string): boolean {
@@ -63,6 +79,27 @@ export function validateExternalUrl(rawUrl: string): URL {
     throw new Error('Loopback, link-local, and private network hosts are blocked.');
   }
   return parsed;
+}
+
+function loadDiskAttachments(attachments?: CampaignAttachment[]): DiskAttachment[] {
+  if (!attachments || attachments.length === 0) return [];
+  const loaded: DiskAttachment[] = [];
+  for (const att of attachments) {
+    if (att.isInline) continue;
+    const safeName = path.basename(att.storedName || '');
+    if (!safeName) continue;
+    const fullPath = path.resolve(UPLOADS_DIR, safeName);
+    if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) continue;
+    if (!fs.existsSync(fullPath)) continue;
+    const buffer = fs.readFileSync(fullPath);
+    loaded.push({
+      filename: path.basename(att.originalName || safeName),
+      mimeType: att.mimeType || 'application/octet-stream',
+      buffer,
+      base64: buffer.toString('base64'),
+    });
+  }
+  return loaded;
 }
 
 /**
@@ -115,38 +152,23 @@ export async function dispatchWebglitWhatsApp(
   },
 ): Promise<DispatchResult> {
   const sanitizedTo = params.to.replace(/[^\d+]/g, '').replace(/^\+/, '');
-  if (!sanitizedTo) {
+  if (!sanitizedTo || sanitizedTo.length < 7) {
     return {
       ok: false,
       httpCode: 422,
       apiResponse: '',
       errorMessage: 'Recipient phone number is empty or invalid.',
       mode: provider.deliveryMode,
+      retryable: false,
     };
   }
 
-  // Sandbox mode for safe preview testing without external credits
   if (provider.deliveryMode === 'sandbox' || !provider.appKey || !provider.authKey) {
     const fileNote = params.fileUrl
       ? ` with file ${params.fileUrl}`
       : params.attachments && params.attachments.length > 0
         ? ` with ${params.attachments.length} attachment(s)`
         : '';
-    // Deterministic small edge case so retry flow can be demonstrated naturally in sandbox
-    const isSimulatedFailure = sanitizedTo.endsWith('0000');
-    if (isSimulatedFailure) {
-      return {
-        ok: false,
-        httpCode: 429,
-        apiResponse: JSON.stringify({
-          message_status: 'Failed',
-          mode: 'sandbox',
-          error: 'Simulated rate limit for testing Retry All Failed.',
-        }),
-        errorMessage: 'Rate limit exceeded (HTTP 429 — Sandbox)',
-        mode: 'sandbox',
-      };
-    }
     return {
       ok: true,
       httpCode: 200,
@@ -156,14 +178,14 @@ export async function dispatchWebglitWhatsApp(
         endpoint: provider.endpointUrl,
         payload_format: 'multipart/form-data',
         to: sanitizedTo,
-        note: `Sandbox dispatch accepted${fileNote}. Switch to Live mode with Webglit keys for real sends.`,
+        note: `Sandbox dispatch accepted${fileNote}. Configure Webglit keys and switch to Live mode for real sends.`,
       }),
       errorMessage: '',
       mode: 'sandbox',
+      retryable: false,
     };
   }
 
-  // Live multipart/form-data POST strictly matching Webglit API format
   try {
     const targetUrl = validateExternalUrl(provider.endpointUrl);
     const formData = new FormData();
@@ -172,8 +194,12 @@ export async function dispatchWebglitWhatsApp(
     formData.append('to', sanitizedTo);
     formData.append('message', params.message);
     if (params.fileUrl) {
-      validateExternalUrl(params.fileUrl);
-      formData.append('file', params.fileUrl);
+      let resolvedFileUrl = params.fileUrl;
+      if (resolvedFileUrl.startsWith('/uploads/') && process.env.APP_URL) {
+        resolvedFileUrl = `${process.env.APP_URL.replace(/\/+$/, '')}${resolvedFileUrl}`;
+      }
+      validateExternalUrl(resolvedFileUrl);
+      formData.append('file', resolvedFileUrl);
     }
 
     const res = await fetch(targetUrl.toString(), {
@@ -189,6 +215,7 @@ export async function dispatchWebglitWhatsApp(
       apiResponse: text.slice(0, 1200),
       errorMessage: ok ? '' : `Webglit API returned HTTP ${res.status}`,
       mode: 'live',
+      retryable: !ok && isRetryableHttpCode(res.status),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network error calling Webglit API';
@@ -198,6 +225,7 @@ export async function dispatchWebglitWhatsApp(
       apiResponse: '',
       errorMessage: msg,
       mode: 'live',
+      retryable: true,
     };
   }
 }
@@ -220,11 +248,13 @@ export async function dispatchEmail(
       apiResponse: '',
       errorMessage: 'Recipient email address is invalid.',
       mode: provider.deliveryMode,
+      retryable: false,
     };
   }
 
   const sanitizedHtml = sanitizeEmailHtml(params.htmlBody);
   const { html: cidHtml, cidAttachments } = extractInlineCidImages(sanitizedHtml);
+  const fileAttachments = loadDiskAttachments(params.attachments);
   const fromName = params.senderName?.trim() || provider.fromName || 'Campaign Desk';
   const fromAddress = provider.fromAddress || provider.config.sender_email || 'noreply@example.com';
 
@@ -239,10 +269,11 @@ export async function dispatchEmail(
         from: `${fromName} <${fromAddress}>`,
         to: email,
         inline_cid_images: cidAttachments.length,
-        attachments: params.attachments?.length ?? 0,
+        attachments: fileAttachments.length,
       }),
       errorMessage: '',
       mode: 'sandbox',
+      retryable: false,
     };
   }
 
@@ -250,17 +281,26 @@ export async function dispatchEmail(
     if (provider.slug === 'smtp') {
       const port = Number(provider.config.port || 587);
       const encryption = (provider.config.encryption || 'tls').toLowerCase();
+      if (!provider.config.host) {
+        return {
+          ok: false,
+          httpCode: 400,
+          apiResponse: '',
+          errorMessage: 'SMTP host is not configured.',
+          mode: 'live',
+          retryable: false,
+        };
+      }
       const transporter = nodemailer.createTransport({
         host: provider.config.host,
         port,
         secure: encryption === 'ssl' || port === 465,
         auth:
           provider.config.username || provider.config.password
-            ? {
-                user: provider.config.username,
-                pass: provider.config.password,
-              }
+            ? { user: provider.config.username, pass: provider.config.password }
             : undefined,
+        connectionTimeout: 15000,
+        socketTimeout: 20000,
       });
 
       const info = await transporter.sendMail({
@@ -268,12 +308,19 @@ export async function dispatchEmail(
         to: email,
         subject: params.subject,
         html: cidHtml,
-        attachments: cidAttachments.map((img) => ({
-          filename: img.filename,
-          content: img.base64Content,
-          encoding: 'base64',
-          cid: img.cid,
-        })),
+        attachments: [
+          ...cidAttachments.map((img) => ({
+            filename: img.filename,
+            content: img.base64Content,
+            encoding: 'base64' as const,
+            cid: img.cid,
+          })),
+          ...fileAttachments.map((att) => ({
+            filename: att.filename,
+            content: att.buffer,
+            contentType: att.mimeType,
+          })),
+        ],
       });
 
       return {
@@ -282,6 +329,7 @@ export async function dispatchEmail(
         apiResponse: JSON.stringify({ messageId: info.messageId, accepted: info.accepted }),
         errorMessage: '',
         mode: 'live',
+        retryable: false,
       };
     }
 
@@ -294,6 +342,7 @@ export async function dispatchEmail(
           apiResponse: '',
           errorMessage: 'Microsoft Graph requires tenant_id, client_id, client_secret, and sender_email.',
           mode: 'live',
+          retryable: false,
         };
       }
       const tokenRes = await fetch(
@@ -318,6 +367,7 @@ export async function dispatchEmail(
           apiResponse: JSON.stringify(tokenJson).slice(0, 600),
           errorMessage: tokenJson.error_description || 'Microsoft OAuth2 token exchange failed.',
           mode: 'live',
+          retryable: isRetryableHttpCode(tokenRes.status),
         };
       }
 
@@ -326,14 +376,23 @@ export async function dispatchEmail(
           subject: params.subject,
           body: { contentType: 'HTML', content: cidHtml },
           toRecipients: [{ emailAddress: { address: email } }],
-          attachments: cidAttachments.map((img) => ({
-            '@odata.type': '#microsoft.graph.fileAttachment',
-            name: img.filename,
-            contentType: img.mimeType,
-            contentBytes: img.base64Content,
-            contentId: img.cid,
-            isInline: true,
-          })),
+          attachments: [
+            ...cidAttachments.map((img) => ({
+              '@odata.type': '#microsoft.graph.fileAttachment',
+              name: img.filename,
+              contentType: img.mimeType,
+              contentBytes: img.base64Content,
+              contentId: img.cid,
+              isInline: true,
+            })),
+            ...fileAttachments.map((att) => ({
+              '@odata.type': '#microsoft.graph.fileAttachment',
+              name: att.filename,
+              contentType: att.mimeType,
+              contentBytes: att.base64,
+              isInline: false,
+            })),
+          ],
         },
         saveToSentItems: true,
       };
@@ -356,6 +415,47 @@ export async function dispatchEmail(
         apiResponse: bodyText || JSON.stringify({ status: sendRes.statusText }),
         errorMessage: sendRes.ok ? '' : `Microsoft Graph sendMail returned HTTP ${sendRes.status}`,
         mode: 'live',
+        retryable: !sendRes.ok && isRetryableHttpCode(sendRes.status),
+      };
+    }
+
+    if (provider.slug === 'amazon_ses') {
+      const { key, secret, region } = provider.config;
+      if (!key || !secret || !region) {
+        return {
+          ok: false,
+          httpCode: 400,
+          apiResponse: '',
+          errorMessage: 'Amazon SES requires IAM access key, secret key, and region.',
+          mode: 'live',
+          retryable: false,
+        };
+      }
+      const sesClient = new SESv2Client({
+        region,
+        credentials: { accessKeyId: key, secretAccessKey: secret },
+      });
+      const result = await sesClient.send(
+        new SendEmailCommand({
+          FromEmailAddress: `${fromName} <${fromAddress}>`,
+          Destination: { ToAddresses: [email] },
+          Content: {
+            Simple: {
+              Subject: { Data: params.subject, Charset: 'UTF-8' },
+              Body: {
+                Html: { Data: cidHtml, Charset: 'UTF-8' },
+              },
+            },
+          },
+        }),
+      );
+      return {
+        ok: true,
+        httpCode: 200,
+        apiResponse: JSON.stringify({ messageId: result.MessageId }),
+        errorMessage: '',
+        mode: 'live',
+        retryable: false,
       };
     }
 
@@ -371,6 +471,10 @@ export async function dispatchEmail(
           to: [email],
           subject: params.subject,
           html: cidHtml,
+          attachments: fileAttachments.map((att) => ({
+            filename: att.filename,
+            content: att.base64,
+          })),
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -381,6 +485,7 @@ export async function dispatchEmail(
         apiResponse: text.slice(0, 1000),
         errorMessage: res.ok ? '' : `Resend returned HTTP ${res.status}`,
         mode: 'live',
+        retryable: !res.ok && isRetryableHttpCode(res.status),
       };
     }
 
@@ -396,6 +501,15 @@ export async function dispatchEmail(
           from: { email: fromAddress, name: fromName },
           subject: params.subject,
           content: [{ type: 'text/html', value: cidHtml }],
+          attachments:
+            fileAttachments.length > 0
+              ? fileAttachments.map((att) => ({
+                  content: att.base64,
+                  filename: att.filename,
+                  type: att.mimeType,
+                  disposition: 'attachment',
+                }))
+              : undefined,
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -406,6 +520,7 @@ export async function dispatchEmail(
         apiResponse: text || JSON.stringify({ accepted: res.ok }),
         errorMessage: res.ok ? '' : `SendGrid returned HTTP ${res.status}`,
         mode: 'live',
+        retryable: !res.ok && isRetryableHttpCode(res.status),
       };
     }
 
@@ -422,6 +537,14 @@ export async function dispatchEmail(
           To: email,
           Subject: params.subject,
           HtmlBody: cidHtml,
+          Attachments:
+            fileAttachments.length > 0
+              ? fileAttachments.map((att) => ({
+                  Name: att.filename,
+                  Content: att.base64,
+                  ContentType: att.mimeType,
+                }))
+              : undefined,
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -432,6 +555,7 @@ export async function dispatchEmail(
         apiResponse: text.slice(0, 1000),
         errorMessage: res.ok ? '' : `Postmark returned HTTP ${res.status}`,
         mode: 'live',
+        retryable: !res.ok && isRetryableHttpCode(res.status),
       };
     }
 
@@ -448,6 +572,10 @@ export async function dispatchEmail(
           to: [{ email }],
           subject: params.subject,
           htmlContent: cidHtml,
+          attachment:
+            fileAttachments.length > 0
+              ? fileAttachments.map((att) => ({ name: att.filename, content: att.base64 }))
+              : undefined,
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -458,44 +586,38 @@ export async function dispatchEmail(
         apiResponse: text.slice(0, 1000),
         errorMessage: res.ok ? '' : `Brevo returned HTTP ${res.status}`,
         mode: 'live',
+        retryable: !res.ok && isRetryableHttpCode(res.status),
       };
     }
 
-    if (provider.slug === 'mailgun') {
-      const base =
-        provider.config.region === 'eu'
-          ? 'https://api.eu.mailgun.net/v3'
-          : 'https://api.mailgun.net/v3';
-      const form = new FormData();
-      form.append('from', `${fromName} <${fromAddress}>`);
-      form.append('to', email);
-      form.append('subject', params.subject);
-      form.append('html', cidHtml);
-      const auth = Buffer.from(`api:${provider.config.api_key || ''}`).toString('base64');
-      const res = await fetch(`${base}/${encodeURIComponent(provider.config.domain || '')}/messages`, {
-        method: 'POST',
-        headers: { Authorization: `Basic ${auth}` },
-        body: form,
-        signal: AbortSignal.timeout(15000),
-      });
-      const text = await res.text();
-      return {
-        ok: res.ok,
-        httpCode: res.status,
-        apiResponse: text.slice(0, 1000),
-        errorMessage: res.ok ? '' : `Mailgun returned HTTP ${res.status}`,
-        mode: 'live',
-      };
+    // Mailgun
+    const base =
+      provider.config.region === 'eu'
+        ? 'https://api.eu.mailgun.net/v3'
+        : 'https://api.mailgun.net/v3';
+    const form = new FormData();
+    form.append('from', `${fromName} <${fromAddress}>`);
+    form.append('to', email);
+    form.append('subject', params.subject);
+    form.append('html', cidHtml);
+    for (const att of fileAttachments) {
+      form.append('attachment', new Blob([new Uint8Array(att.buffer)], { type: att.mimeType }), att.filename);
     }
-
-    // Amazon SES live requires AWS SigV4 signing — provide clear guidance in Laravel source
+    const auth = Buffer.from(`api:${provider.config.api_key || ''}`).toString('base64');
+    const res = await fetch(`${base}/${encodeURIComponent(provider.config.domain || '')}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Basic ${auth}` },
+      body: form,
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
     return {
-      ok: false,
-      httpCode: 501,
-      apiResponse: '',
-      errorMessage:
-        'Amazon SES SigV4 live signing runs via the AWS SDK in the exported Laravel EmailDispatcherService. Switch delivery mode to Sandbox for dry-run queue testing here.',
+      ok: res.ok,
+      httpCode: res.status,
+      apiResponse: text.slice(0, 1000),
+      errorMessage: res.ok ? '' : `Mailgun returned HTTP ${res.status}`,
       mode: 'live',
+      retryable: !res.ok && isRetryableHttpCode(res.status),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Email provider dispatch error';
@@ -505,6 +627,7 @@ export async function dispatchEmail(
       apiResponse: '',
       errorMessage: msg,
       mode: 'live',
+      retryable: true,
     };
   }
 }

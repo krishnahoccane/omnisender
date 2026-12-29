@@ -16,6 +16,7 @@ export function ContactsView() {
   const [showNewList, setShowNewList] = useState(false);
   const [newListName, setNewListName] = useState('');
   const [newListDesc, setNewListDesc] = useState('');
+  const [confirmDeleteListId, setConfirmDeleteListId] = useState<number | null>(null);
 
   // Manual contact form
   const [showAddContact, setShowAddContact] = useState(false);
@@ -34,13 +35,16 @@ export function ContactsView() {
   const loadLists = async (preserveId?: number) => {
     const res = await apiRequest<{ lists: ContactList[] }>('/api/contact-lists');
     setLists(res.lists);
-    const targetId = preserveId ?? selectedListId ?? res.lists[0]?.id ?? null;
+    const targetId = preserveId ?? (res.lists.some((l) => l.id === selectedListId) ? selectedListId : null) ?? res.lists[0]?.id ?? null;
     if (targetId) {
       setSelectedListId(targetId);
       const detail = await apiRequest<{ list: ContactList; contacts: Contact[] }>(
         `/api/contact-lists/${targetId}/contacts`,
       );
       setContacts(detail.contacts);
+    } else {
+      setSelectedListId(null);
+      setContacts([]);
     }
   };
 
@@ -124,6 +128,23 @@ export function ContactsView() {
       await loadLists(selectedListId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  };
+
+  const handleDeleteList = async (list: ContactList) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(`/api/contact-lists/${list.id}`, { method: 'DELETE' });
+      setConfirmDeleteListId(null);
+      setNotice(`Deleted list "${list.name}".`);
+      setSelectedListId(null);
+      await loadLists();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete contact list.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -332,13 +353,56 @@ export function ContactsView() {
 
         {/* Contacts Table */}
         <div className="lg:col-span-3 surface-panel rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-hairline)' }}>
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {activeList?.name || 'Contacts'}
-            </h2>
-            <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              {contacts.length} row(s)
-            </span>
+          <div className="px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--border-hairline)' }}>
+            <div className="flex items-center gap-3">
+              <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                {activeList?.name || 'Contacts'}
+              </h2>
+              <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                {contacts.length} row(s)
+              </span>
+            </div>
+            {activeList && (
+              <div className="flex items-center gap-2">
+                {confirmDeleteListId === activeList.id ? (
+                  <>
+                    <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      Delete list & contacts?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDeleteList(activeList)}
+                      className="rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer border"
+                      style={{
+                        color: 'var(--status-err)',
+                        borderColor: 'rgba(239,68,68,0.45)',
+                        backgroundColor: 'rgba(239,68,68,0.1)',
+                      }}
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteListId(null)}
+                      className="btn-secondary rounded-md px-2.5 py-1 text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteListId(activeList.id)}
+                    className="btn-secondary rounded-md px-2.5 py-1 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    style={{ color: 'var(--status-err)' }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete List
+                  </button>
+                )}
+              </div>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">

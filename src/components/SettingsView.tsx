@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, Send, Upload } from 'lucide-react';
-import { apiRequest } from '../lib/api.ts';
+import { CheckCircle2, Download, Loader2, Send, ShieldCheck, Trash2, Upload, UserPlus, Users } from 'lucide-react';
+import { apiDownloadFile, apiRequest } from '../lib/api.ts';
 import { fileToBase64 } from '../lib/mergeTags.ts';
 import { TIMEZONES } from '../lib/themes.ts';
 import type {
@@ -10,8 +10,10 @@ import type {
   LoginStyleId,
   NavStyleId,
   SystemConfigPublic,
+  SystemHealthInfo,
   ThemeId,
   UserProfile,
+  UserRole,
   WhatsAppProviderPublic,
 } from '../shared/types.ts';
 import { LoginStylePicker, NavStylePicker, ThemePicker } from './AppearancePickers.tsx';
@@ -21,7 +23,7 @@ interface SettingsViewProps {
   onSettingsUpdated: (company: CompanySettings, appearance: AppearanceSettings) => void;
 }
 
-type SettingsTab = 'appearance' | 'whatsapp' | 'email';
+type SettingsTab = 'appearance' | 'whatsapp' | 'email' | 'team' | 'system';
 
 export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsTab>('appearance');
@@ -65,7 +67,25 @@ export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
   const [draftMode, setDraftMode] = useState<'live' | 'sandbox'>('sandbox');
   const [testEmailAddr, setTestEmailAddr] = useState('');
 
+  // Team & System Health (Super Admin)
+  const [teamUsers, setTeamUsers] = useState<UserProfile[]>([]);
+  const [health, setHealth] = useState<SystemHealthInfo | null>(null);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('staff');
+
   const isAdmin = user.role === 'super_admin';
+
+  const loadAdminExtras = async () => {
+    if (!isAdmin) return;
+    const [uRes, hRes] = await Promise.all([
+      apiRequest<{ users: UserProfile[] }>('/api/users'),
+      apiRequest<SystemHealthInfo>('/api/system/health'),
+    ]);
+    setTeamUsers(uRes.users);
+    setHealth(hRes);
+  };
 
   const loadSettings = async () => {
     const res = await apiRequest<{
@@ -92,6 +112,7 @@ export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
     if (activeEp && editingProviderId === null) {
       selectEmailProvider(activeEp);
     }
+    await loadAdminExtras();
   };
 
   const selectEmailProvider = (p: EmailProviderPublic) => {
@@ -309,6 +330,12 @@ export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
             { id: 'appearance', label: 'Appearance' },
             { id: 'whatsapp', label: 'API · WhatsApp (Webglit)' },
             { id: 'email', label: 'API · Email (8 Providers)' },
+            ...(isAdmin
+              ? [
+                  { id: 'team' as SettingsTab, label: 'Team' },
+                  { id: 'system' as SettingsTab, label: 'System & Security' },
+                ]
+              : []),
           ] as Array<{ id: SettingsTab; label: string }>
         ).map((item) => {
           const active = tab === item.id;
@@ -320,6 +347,9 @@ export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
                 setTab(item.id);
                 setError('');
                 setNotice('');
+                if (item.id === 'team' || item.id === 'system') {
+                  loadAdminExtras().catch(() => {});
+                }
               }}
               className="px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer transition-colors"
               style={{
@@ -698,6 +728,217 @@ export function SettingsView({ user, onSettingsUpdated }: SettingsViewProps) {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 4: Team Management (Super Admin) */}
+      {tab === 'team' && isAdmin && (
+        <div className="space-y-6">
+          <div className="surface-panel rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <UserPlus className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Add Team Member
+              </h2>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <input
+                className="input-field rounded-lg px-3 py-2 text-sm"
+                placeholder="Full Name"
+                value={newUserName}
+                onChange={(e) => setNewUserName(e.target.value)}
+              />
+              <input
+                type="email"
+                className="input-field rounded-lg px-3 py-2 text-sm"
+                placeholder="Email address"
+                value={newUserEmail}
+                onChange={(e) => setNewUserEmail(e.target.value)}
+              />
+              <input
+                type="password"
+                className="input-field rounded-lg px-3 py-2 text-sm"
+                placeholder="Password (min 8 chars)"
+                value={newUserPassword}
+                onChange={(e) => setNewUserPassword(e.target.value)}
+              />
+              <div className="flex items-center gap-2">
+                <select
+                  className="input-field flex-1 rounded-lg px-3 py-2 text-sm"
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                >
+                  <option value="staff">Staff</option>
+                  <option value="super_admin">Super Admin</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={saving || !newUserName || !newUserEmail || newUserPassword.length < 8}
+                  onClick={async () => {
+                    setSaving(true);
+                    try {
+                      await apiRequest('/api/users', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          name: newUserName,
+                          email: newUserEmail,
+                          password: newUserPassword,
+                          role: newUserRole,
+                        }),
+                      });
+                      setNewUserName('');
+                      setNewUserEmail('');
+                      setNewUserPassword('');
+                      await loadAdminExtras();
+                      flash('Team member created.');
+                    } catch (err) {
+                      flash(err instanceof Error ? err.message : 'Failed to create user.', true);
+                    } finally {
+                      setSaving(false);
+                    }
+                  }}
+                  className="btn-primary rounded-lg px-4 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b flex items-center gap-2 text-sm font-semibold" style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-primary)' }}>
+              <Users className="w-4 h-4" />
+              Team Accounts ({teamUsers.length})
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b text-xs text-left" style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-muted)' }}>
+                    <th className="px-5 py-3 font-medium">Name</th>
+                    <th className="px-4 py-3 font-medium">Email</th>
+                    <th className="px-4 py-3 font-medium">Role</th>
+                    <th className="px-4 py-3 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+                  {teamUsers.map((member) => (
+                    <tr key={member.id}>
+                      <td className="px-5 py-3 font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {member.name}
+                        {member.id === user.id ? ' (you)' : ''}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-mono" style={{ color: 'var(--text-secondary)' }}>
+                        {member.email}
+                      </td>
+                      <td className="px-4 py-3 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                        {member.role === 'super_admin' ? 'Super Admin' : 'Staff'}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {member.id !== user.id && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await apiRequest(`/api/users/${member.id}`, { method: 'DELETE' });
+                                await loadAdminExtras();
+                                flash(`Removed ${member.email}.`);
+                              } catch (err) {
+                                flash(err instanceof Error ? err.message : 'Delete failed.', true);
+                              }
+                            }}
+                            className="p-1.5 rounded cursor-pointer"
+                            style={{ color: 'var(--status-err)' }}
+                            aria-label={`Remove ${member.email}`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: System & Security Health */}
+      {tab === 'system' && isAdmin && health && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="surface-panel rounded-xl p-5">
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Database Engine</p>
+              <p className="font-mono text-sm font-semibold mt-2" style={{ color: 'var(--text-primary)' }}>
+                {health.databaseEngine}
+              </p>
+              <p className="text-[11px] font-mono mt-1" style={{ color: 'var(--text-muted)' }}>
+                Schema v{health.schemaVersion}
+              </p>
+            </div>
+            <div className="surface-panel rounded-xl p-5">
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Secrets Encryption</p>
+              <p
+                className="font-mono text-sm font-semibold mt-2"
+                style={{ color: health.encryptionKeyConfigured ? 'var(--status-ok)' : 'var(--status-warn)' }}
+              >
+                {health.encryptionKeyConfigured ? 'ENCRYPTION_KEY set' : 'Env key recommended'}
+              </p>
+              <p className="text-[11px] mt-1" style={{ color: 'var(--text-muted)' }}>
+                AES-256-GCM at rest
+              </p>
+            </div>
+            <div className="surface-panel rounded-xl p-5">
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Active Sessions</p>
+              <p className="font-mono text-xl font-semibold tabular-nums mt-2" style={{ color: 'var(--text-primary)' }}>
+                {health.activeSessions}
+              </p>
+              <p className="text-[11px] mt-1" style={{ color: 'var(--text-muted)' }}>
+                SHA-256 stored in SQLite
+              </p>
+            </div>
+            <div className="surface-panel rounded-xl p-5">
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Runtime Uptime</p>
+              <p className="font-mono text-xl font-semibold tabular-nums mt-2" style={{ color: 'var(--text-primary)' }}>
+                {health.uptimeSeconds}s
+              </p>
+              <p className="text-[11px] font-mono mt-1" style={{ color: 'var(--text-muted)' }}>
+                {health.nodeVersion} · {health.memoryMb.rss} MB RSS
+              </p>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+              <div>
+                <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Audit Export & Queue Snapshot
+                </h3>
+                <p className="text-xs mt-1 font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                  Sent: {health.queueStats.sent} · Queued: {health.queueStats.queued} · Retrying: {health.queueStats.retrying} · Failed: {health.queueStats.failed}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="/api/docs"
+                target="_blank"
+                rel="noreferrer"
+                className="btn-primary rounded-lg px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                Open API Docs (/api/docs)
+              </a>
+              <button
+                type="button"
+                onClick={() => apiDownloadFile('/api/activity-logs/export-csv', 'activity-logs.csv')}
+                className="btn-secondary rounded-lg px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Activity Log CSV
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

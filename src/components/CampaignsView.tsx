@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bold,
+  Download,
   ImagePlus,
   Italic,
   Link2,
@@ -21,7 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api.ts';
+import { apiDownloadFile, apiRequest } from '../lib/api.ts';
 import {
   extractMergeTags,
   fileToBase64,
@@ -89,6 +90,7 @@ export function CampaignsView({
   const [page, setPage] = useState(1);
   const [modalRow, setModalRow] = useState<CampaignRecipient | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [linkUrl, setLinkUrl] = useState('https://');
 
@@ -343,6 +345,22 @@ export function CampaignsView({
     }
   };
 
+  const handleDeleteCampaign = async (id: number, label: string) => {
+    setActionBusyId(id);
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(`/api/campaigns/${id}`, { method: 'DELETE' });
+      setConfirmDeleteId(null);
+      setNotice(`Deleted campaign "${label}".`);
+      await loadBase();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete campaign.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
   const pageSize = 15;
   const totalPages = Math.max(1, Math.ceil(recipients.length / pageSize));
   const paginatedRows = recipients.slice((page - 1) * pageSize, page * pageSize);
@@ -374,6 +392,17 @@ export function CampaignsView({
             </button>
           </div>
         </div>
+
+        {error && (
+          <div className="text-sm px-4 py-3 rounded-lg border" style={{ backgroundColor: 'rgba(239,68,68,0.1)', borderColor: 'rgba(239,68,68,0.35)', color: 'var(--status-err)' }}>
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="text-sm px-4 py-3 rounded-lg border" style={{ backgroundColor: 'rgba(34,197,94,0.1)', borderColor: 'rgba(34,197,94,0.35)', color: 'var(--status-ok)' }}>
+            {notice}
+          </div>
+        )}
 
         {loading ? (
           <div className="py-12 flex items-center justify-center gap-2 text-sm" style={{ color: 'var(--text-secondary)' }}>
@@ -435,19 +464,55 @@ export function CampaignsView({
                         <td className="px-4 py-3 text-right font-mono text-xs whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
                           {formatDateTime(c.createdAt)}
                         </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedCampaignId(c.id);
-                              setStatusFilter('all');
-                              setPage(1);
-                              setMode('detail');
-                            }}
-                            className="btn-secondary rounded-md px-3 py-1 text-xs font-medium cursor-pointer"
-                          >
-                            Track Rows
-                          </button>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedCampaignId(c.id);
+                                setStatusFilter('all');
+                                setPage(1);
+                                setMode('detail');
+                              }}
+                              className="btn-secondary rounded-md px-3 py-1 text-xs font-medium cursor-pointer"
+                            >
+                              Track Rows
+                            </button>
+                            {confirmDeleteId === c.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={actionBusyId === c.id}
+                                  onClick={() => handleDeleteCampaign(c.id, c.name)}
+                                  className="rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer border"
+                                  style={{
+                                    color: 'var(--status-err)',
+                                    borderColor: 'rgba(239,68,68,0.45)',
+                                    backgroundColor: 'rgba(239,68,68,0.1)',
+                                  }}
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="btn-secondary rounded-md px-2 py-1 text-xs cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(c.id)}
+                                aria-label={`Delete campaign ${c.name}`}
+                                className="p-1.5 rounded-md cursor-pointer hover:opacity-80"
+                                style={{ color: 'var(--status-err)' }}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -928,6 +993,19 @@ export function CampaignsView({
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Retry All Failed ({c.failedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const slug = c.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || `campaign-${c.id}`;
+                apiDownloadFile(`/api/campaigns/${c.id}/export-csv`, `${slug}-delivery-report.csv`).catch(
+                  (err) => setError(err instanceof Error ? err.message : 'Export failed.'),
+                );
+              }}
+              className="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export CSV
             </button>
           </div>
         )}

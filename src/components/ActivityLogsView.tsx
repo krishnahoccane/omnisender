@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Code, Loader2, X } from 'lucide-react';
-import { apiRequest } from '../lib/api.ts';
+import { Code, Download, Loader2, X } from 'lucide-react';
+import { apiDownloadFile, apiRequest } from '../lib/api.ts';
 import { formatDateTime } from '../lib/mergeTags.ts';
 import type { ActivityLog } from '../shared/types.ts';
 
@@ -44,13 +44,32 @@ export function ActivityLogsView() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-          Activity Log
-        </h1>
-        <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-          Immutable audit trail capturing logins, theme updates, provider switches, imports, campaigns, resends, and failures.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+            Activity Log
+          </h1>
+          <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
+            Immutable audit trail capturing logins, theme updates, provider switches, imports, campaigns, resends, and failures.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            const qs = new URLSearchParams({
+              user: userFilter,
+              module: moduleFilter,
+              action: actionFilter,
+              dateFrom,
+              dateTo,
+            }).toString();
+            void apiDownloadFile(`/api/activity-logs/export-csv?${qs}`, 'activity-logs.csv');
+          }}
+          className="btn-secondary rounded-lg px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Export CSV
+        </button>
       </div>
 
       {/* Filters */}

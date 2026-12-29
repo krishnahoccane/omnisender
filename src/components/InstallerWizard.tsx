@@ -481,7 +481,7 @@ export function InstallerWizard({
                 Step 2 — Database Connection
               </h2>
               <p className="text-sm mt-1 mb-5" style={{ color: 'var(--text-secondary)' }}>
-                Choose the built-in persistent store for immediate zero-setup operation or enter MySQL credentials for production hosting.
+                Use the embedded SQLite (WAL) database for self-contained production deployment or store MySQL credentials for the Laravel blueprint.
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5">
@@ -495,10 +495,10 @@ export function InstallerWizard({
                   }}
                 >
                   <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                    Built-in Persistent Store
+                    SQLite (WAL Mode — Production Ready)
                   </p>
                   <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    Runs immediately in this environment with zero external database server required.
+                    ACID transactional SQL database with encrypted secrets, persistent sessions, and indexed queue polling.
                   </p>
                 </button>
                 <button
