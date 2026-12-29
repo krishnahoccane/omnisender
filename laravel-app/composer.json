@@ -1,12 +1,11 @@
 {
   "name": "relaydesk/campaign-platform",
   "type": "project",
-  "description": "Self-hosted bulk WhatsApp & Email marketing campaign platform built with Laravel 11+ and Blade (zero JS frameworks).",
+  "description": "Self-hosted bulk WhatsApp & Email marketing campaign platform built with Laravel 13+ and Blade (zero JS frameworks).",
   "license": "MIT",
   "require": {
-    "php": "^8.2",
-    "laravel/framework": "^11.0",
-    "laravel/tinker": "^2.9",
+    "php": "^8.3",
+    "laravel/framework": "^13.0",
     "aws/aws-sdk-php": "^3.300"
   },
   "autoload": {

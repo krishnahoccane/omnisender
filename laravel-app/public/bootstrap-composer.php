@@ -268,7 +268,7 @@ $memLimit = (string) ini_get('memory_limit');
 $memMb = step0_parse_memory_mb($memLimit);
 $maxExec = (string) ini_get('max_execution_time');
 $checks = [
-    ['PHP Version >= 8.2', 'Detected ' . PHP_VERSION, version_compare(PHP_VERSION, '8.2.0', '>=')],
+    ['PHP Version >= 8.3', 'Detected ' . PHP_VERSION, version_compare(PHP_VERSION, '8.3.0', '>=')],
     ['Extension: phar', extension_loaded('phar') ? 'Loaded' : 'Missing', extension_loaded('phar')],
     ['Extension: curl', extension_loaded('curl') ? 'Loaded' : 'Missing', extension_loaded('curl')],
     ['Extension: zip', extension_loaded('zip') ? 'Loaded' : 'Missing', extension_loaded('zip')],

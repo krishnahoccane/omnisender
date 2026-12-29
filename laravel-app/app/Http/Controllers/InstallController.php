@@ -29,9 +29,9 @@ class InstallController extends Controller
         $requiredExts = ['pdo', 'pdo_mysql', 'mbstring', 'openssl', 'tokenizer', 'xml', 'ctype', 'json', 'curl', 'fileinfo', 'zip'];
         $checks = [
             [
-                'label' => 'PHP Version >= 8.2',
+                'label' => 'PHP Version >= 8.3',
                 'detail' => 'Detected PHP '.PHP_VERSION,
-                'passed' => version_compare(PHP_VERSION, '8.2.0', '>='),
+                'passed' => version_compare(PHP_VERSION, '8.3.0', '>='),
             ],
         ];
         foreach ($requiredExts as $ext) {
