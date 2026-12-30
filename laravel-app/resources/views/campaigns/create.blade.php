@@ -38,9 +38,12 @@
         </div>
 
         @if($channel === 'email')
+            @php
+                $defaultSubject = 'Hello {{Name}}, update from {{Company}}';
+            @endphp
             <div class="grid grid-2">
                 <div class="field"><label>Sender Name</label><input type="text" name="sender_name" value="{{ old('sender_name', $company['company_name'] ?? 'RelayDesk') }}"></div>
-                <div class="field"><label>Email Subject</label><input type="text" name="subject" value="{{ old('subject', 'Hello @{{Name}}, update from @{{Company}}') }}" required></div>
+                <div class="field"><label>Email Subject</label><input type="text" name="subject" value="{{ old('subject', $defaultSubject) }}" required></div>
             </div>
         @endif
 
