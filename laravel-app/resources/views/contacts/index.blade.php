@@ -52,7 +52,7 @@
                     <div class="grid grid-2">
                         <div class="field">
                             <label>Upload CSV File</label>
-                            <input type="file" name="csv_file" accept=".csv,text/csv">
+                            <input type="file" name="csv_file" accept=".csv,.txt,text/csv,text/plain">
                         </div>
                         <div class="field">
                             <label>Or Paste CSV Text</label>
