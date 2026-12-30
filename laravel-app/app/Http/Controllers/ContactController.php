@@ -53,7 +53,15 @@ class ContactController extends Controller
             'company' => 'nullable|string|max:160',
             'city' => 'nullable|string|max:120',
         ]);
-        Contact::create(array_merge($data, ['contact_list_id' => $list->id, 'custom_fields' => []]));
+        Contact::create([
+            'contact_list_id' => $list->id,
+            'name' => (string) ($data['name'] ?? ''),
+            'phone' => (string) ($data['phone'] ?? ''),
+            'email' => (string) ($data['email'] ?? ''),
+            'company' => (string) ($data['company'] ?? ''),
+            'city' => (string) ($data['city'] ?? ''),
+            'custom_fields' => [],
+        ]);
         return redirect()->route('contacts.index', ['list' => $list->id])->with('success', 'Contact added.');
     }
 

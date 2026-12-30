@@ -36,10 +36,15 @@ class SendCampaignRecipientJob implements ShouldQueue
             return;
         }
 
-        $row->update([
-            'status' => 'processing',
-            'attempts' => $row->attempts + 1,
-        ]);
+        $claimed = CampaignRecipient::where('id', $row->id)
+            ->whereIn('status', ['queued', 'retrying'])
+            ->update([
+                'status' => 'processing',
+                'attempts' => $row->attempts + 1,
+            ]);
+        if ($claimed === 0) {
+            return;
+        }
 
         if ($campaign->channel === 'whatsapp') {
             $provider = WhatsAppProvider::where('is_active', true)->first();

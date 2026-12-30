@@ -122,7 +122,7 @@ class SettingsController extends Controller
             'message' => 'nullable|string|max:1000',
             'file_url' => 'nullable|url|max:500',
         ]);
-        $res = $wa->send($provider, $data['to'], $data['message'] ?: 'Test message from RelayDesk', [], $data['file_url'] ?? null);
+        $res = $wa->send($provider, $data['to'], ($data['message'] ?? '') ?: 'Test message from RelayDesk', [], $data['file_url'] ?? null);
         ActivityLogger::log('whatsapp_test_sent', 'settings', "Sent WhatsApp test to {$data['to']} (".($res['ok'] ? 'OK' : 'Failed').').', $request->user(), $request);
         return redirect()->route('settings.index', ['tab' => 'whatsapp'])->with($res['ok'] ? 'success' : 'error', $res['ok'] ? 'Test sent: '.$res['api_response'] : $res['error_message']);
     }

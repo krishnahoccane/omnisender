@@ -97,15 +97,19 @@ class CampaignController extends Controller
             if (! is_dir($dir)) {
                 mkdir($dir, 0775, true);
             }
-            $serverMime = $file->getMimeType() ?: 'application/octet-stream';
-            $file->move($dir, $stored);
-            $attachments[] = [
-                'original_name' => basename($file->getClientOriginalName()),
-                'stored_name' => $stored,
-                'mime_type' => $serverMime,
-                'size_bytes' => filesize($dir.DIRECTORY_SEPARATOR.$stored),
-                'public_url' => '/uploads/'.$stored,
-            ];
+            try {
+                $serverMime = $file->getMimeType() ?: 'application/octet-stream';
+                $file->move($dir, $stored);
+                $attachments[] = [
+                    'original_name' => mb_substr(basename($file->getClientOriginalName()), 0, 200),
+                    'stored_name' => $stored,
+                    'mime_type' => $serverMime,
+                    'size_bytes' => (int) (@filesize($dir.DIRECTORY_SEPARATOR.$stored) ?: 0),
+                    'public_url' => '/uploads/'.$stored,
+                ];
+            } catch (\Throwable $e) {
+                return back()->withInput()->with('error', 'Failed to save attachment: '.$e->getMessage());
+            }
         }
 
         $status = match ($data['launch_mode']) {
@@ -116,26 +120,34 @@ class CampaignController extends Controller
 
         $defaultSender = Setting::getValue('company', ['company_name' => 'RelayDesk'])['company_name'] ?? 'RelayDesk';
 
-        [$campaign, $createdIds] = DB::transaction(function () use ($data, $list, $recipientField, $defaultSender, $attachments, $status, $preparedRows, $request) {
+        $scheduledAt = ($status === 'scheduled' && ! empty($data['scheduled_at']))
+            ? \Illuminate\Support\Carbon::parse($data['scheduled_at'])
+            : null;
+        $minDelay = max(1, (int) ($data['min_delay_seconds'] ?? 5));
+        $maxDelay = max($minDelay, (int) ($data['max_delay_seconds'] ?? 30));
+        $senderName = mb_substr(trim((string) ($data['sender_name'] ?? '')) ?: $defaultSender, 0, 120);
+        $subject = mb_substr((string) ($data['subject'] ?? ''), 0, 300);
+
+        [$campaign, $createdIds] = DB::transaction(function () use ($data, $list, $recipientField, $senderName, $subject, $attachments, $status, $scheduledAt, $minDelay, $maxDelay, $preparedRows, $request) {
             $campaign = Campaign::create([
-                'name' => $data['name'],
+                'name' => mb_substr((string) $data['name'], 0, 200),
                 'channel' => $data['channel'],
                 'contact_list_id' => $list->id,
-                'contact_list_name' => $list->name,
-                'recipient_field' => $recipientField,
-                'sender_name' => $data['sender_name'] ?: $defaultSender,
-                'subject' => $data['subject'] ?? '',
-                'body' => $data['body'],
+                'contact_list_name' => mb_substr((string) $list->name, 0, 160),
+                'recipient_field' => mb_substr($recipientField, 0, 80),
+                'sender_name' => $senderName,
+                'subject' => $subject,
+                'body' => (string) $data['body'],
                 'merge_tag_map' => [],
                 'attachments_json' => $attachments,
                 'interval_count' => (int) ($data['interval_count'] ?? 0),
                 'interval_break_minutes' => (int) ($data['interval_break_minutes'] ?? 0),
-                'min_delay_seconds' => $data['channel'] === 'whatsapp' ? (int) ($data['min_delay_seconds'] ?? 5) : 0,
-                'max_delay_seconds' => $data['channel'] === 'whatsapp' ? max((int) ($data['min_delay_seconds'] ?? 5), (int) ($data['max_delay_seconds'] ?? 30)) : 0,
-                'scheduled_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
+                'min_delay_seconds' => $data['channel'] === 'whatsapp' ? $minDelay : 0,
+                'max_delay_seconds' => $data['channel'] === 'whatsapp' ? $maxDelay : 0,
+                'scheduled_at' => $scheduledAt,
                 'status' => $status,
                 'started_at' => $status === 'running' ? now() : null,
-                'next_resume_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
+                'next_resume_at' => $scheduledAt,
                 'created_by' => $request->user()->id,
             ]);
 
@@ -146,10 +158,10 @@ class CampaignController extends Controller
                     'campaign_id' => $campaign->id,
                     'row_number' => $idx + 1,
                     'contact_id' => $contact->id,
-                    'recipient' => $entry['target'],
-                    'contact_name' => $contact->name ?: 'Row '.($idx + 1),
-                    'rendered_subject' => MergeTagService::render($campaign->subject, $contact),
-                    'rendered_body' => MergeTagService::render($campaign->body, $contact),
+                    'recipient' => mb_substr((string) $entry['target'], 0, 250),
+                    'contact_name' => mb_substr((string) ($contact->name ?: 'Row '.($idx + 1)), 0, 160),
+                    'rendered_subject' => mb_substr(MergeTagService::render((string) $campaign->subject, $contact), 0, 300),
+                    'rendered_body' => MergeTagService::render((string) $campaign->body, $contact),
                     'attachments_json' => $attachments,
                     'status' => 'queued',
                 ]);
@@ -184,7 +196,9 @@ class CampaignController extends Controller
             $batch = 0;
             foreach ($recipientIds as $id) {
                 if ($campaign->channel === 'whatsapp') {
-                    $cumulativeDelay += random_int(max(1, $campaign->min_delay_seconds), max(1, $campaign->max_delay_seconds));
+                    $minD = max(1, (int) $campaign->min_delay_seconds);
+                    $maxD = max($minD, (int) $campaign->max_delay_seconds);
+                    $cumulativeDelay += random_int($minD, $maxD);
                 }
                 $batch++;
                 if ($campaign->interval_count > 0 && $campaign->interval_break_minutes > 0 && $batch >= $campaign->interval_count) {
