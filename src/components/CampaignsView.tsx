@@ -572,9 +572,9 @@ export function CampaignsView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Form */}
-          <div className="xl:col-span-7 surface-panel rounded-xl p-6 space-y-5">
+          <div className="lg:col-span-7 surface-panel rounded-xl p-6 space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Campaign Name</label>
@@ -857,7 +857,7 @@ export function CampaignsView({
           </div>
 
           {/* Live Row 1 Preview */}
-          <div className="xl:col-span-5 surface-panel rounded-xl p-5 sticky top-20 space-y-3">
+          <div className="lg:col-span-5 surface-panel rounded-xl p-5 lg:sticky lg:top-6 space-y-3 min-w-0">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
                 Live Preview (Row 1)
@@ -906,8 +906,8 @@ export function CampaignsView({
                 <iframe
                   title="Email Row 1 Preview"
                   sandbox=""
-                  srcDoc={`<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.55;color:#1e293b;margin:16px;">${sanitizePreviewHtml(previewBody)}</body></html>`}
-                  className="w-full h-72 border-0 bg-white"
+                  srcDoc={`<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.55;color:#1e293b;margin:16px;">${sanitizePreviewHtml(previewBody) || '<p style="color:#64748b;">Your email message preview will appear here...</p>'}</body></html>`}
+                  className="block w-full h-72 min-h-[280px] border-0 bg-white"
                 />
                 {attachments.length > 0 && (
                   <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-600 flex flex-wrap gap-3">

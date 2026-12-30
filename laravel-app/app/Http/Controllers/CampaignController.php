@@ -36,7 +36,26 @@ class CampaignController extends Controller
         $channel = $request->query('channel') === 'email' ? 'email' : 'whatsapp';
         $lists = ContactList::withCount('contacts')->orderBy('name')->get();
         $company = Setting::getValue('company', ['company_name' => 'RelayDesk']);
-        return view('campaigns.create', compact('channel', 'lists', 'company'));
+        $sampleContacts = [];
+        $listColumns = [];
+        foreach ($lists as $list) {
+            $cols = is_array($list->columns) && count($list->columns) > 0
+                ? array_values(array_map('strval', $list->columns))
+                : ['Name', 'Phone', 'Email', 'Company', 'City'];
+            $listColumns[$list->id] = $cols;
+            $first = Contact::where('contact_list_id', $list->id)->orderBy('id')->first();
+            if ($first) {
+                $sampleContacts[$list->id] = [
+                    'name' => (string) $first->name,
+                    'phone' => (string) $first->phone,
+                    'email' => (string) $first->email,
+                    'company' => (string) $first->company,
+                    'city' => (string) $first->city,
+                    'custom_fields' => is_array($first->custom_fields) ? $first->custom_fields : [],
+                ];
+            }
+        }
+        return view('campaigns.create', compact('channel', 'lists', 'company', 'sampleContacts', 'listColumns'));
     }
 
     public function store(Request $request)
@@ -55,6 +74,9 @@ class CampaignController extends Controller
             'max_delay_seconds' => 'nullable|integer|min:1',
             'scheduled_at' => 'nullable|date',
             'launch_mode' => 'required|in:now,draft,schedule',
+            'merge_tag_map' => 'nullable|array',
+            'custom_map_tags' => 'nullable|array',
+            'custom_map_cols' => 'nullable|array',
             'attachment' => 'nullable|file|mimes:jpg,jpeg,png,gif,webp,pdf,doc,docx,txt,csv,xlsx|max:8192',
         ]);
 
@@ -128,7 +150,27 @@ class CampaignController extends Controller
         $senderName = mb_substr(trim((string) ($data['sender_name'] ?? '')) ?: $defaultSender, 0, 120);
         $subject = mb_substr((string) ($data['subject'] ?? ''), 0, 300);
 
-        [$campaign, $createdIds] = DB::transaction(function () use ($data, $list, $recipientField, $senderName, $subject, $attachments, $status, $scheduledAt, $minDelay, $maxDelay, $preparedRows, $request) {
+        $mergeTagMap = [];
+        foreach (($data['merge_tag_map'] ?? []) as $tagKey => $colVal) {
+            $t = trim((string) $tagKey);
+            $c = trim((string) $colVal);
+            if ($t !== '' && $c !== '') {
+                $mergeTagMap[mb_substr($t, 0, 80)] = mb_substr($c, 0, 80);
+            }
+        }
+        $customTags = $data['custom_map_tags'] ?? [];
+        $customCols = $data['custom_map_cols'] ?? [];
+        if (is_array($customTags) && is_array($customCols)) {
+            foreach ($customTags as $i => $rawTag) {
+                $t = trim((string) $rawTag);
+                $c = trim((string) ($customCols[$i] ?? ''));
+                if ($t !== '' && $c !== '') {
+                    $mergeTagMap[mb_substr($t, 0, 80)] = mb_substr($c, 0, 80);
+                }
+            }
+        }
+
+        [$campaign, $createdIds] = DB::transaction(function () use ($data, $list, $recipientField, $senderName, $subject, $mergeTagMap, $attachments, $status, $scheduledAt, $minDelay, $maxDelay, $preparedRows, $request) {
             $campaign = Campaign::create([
                 'name' => mb_substr((string) $data['name'], 0, 200),
                 'channel' => $data['channel'],
@@ -138,7 +180,7 @@ class CampaignController extends Controller
                 'sender_name' => $senderName,
                 'subject' => $subject,
                 'body' => (string) $data['body'],
-                'merge_tag_map' => [],
+                'merge_tag_map' => $mergeTagMap,
                 'attachments_json' => $attachments,
                 'interval_count' => (int) ($data['interval_count'] ?? 0),
                 'interval_break_minutes' => (int) ($data['interval_break_minutes'] ?? 0),
@@ -160,8 +202,8 @@ class CampaignController extends Controller
                     'contact_id' => $contact->id,
                     'recipient' => mb_substr((string) $entry['target'], 0, 250),
                     'contact_name' => mb_substr((string) ($contact->name ?: 'Row '.($idx + 1)), 0, 160),
-                    'rendered_subject' => mb_substr(MergeTagService::render((string) $campaign->subject, $contact), 0, 300),
-                    'rendered_body' => MergeTagService::render((string) $campaign->body, $contact),
+                    'rendered_subject' => mb_substr(MergeTagService::render((string) $campaign->subject, $contact, $mergeTagMap), 0, 300),
+                    'rendered_body' => MergeTagService::render((string) $campaign->body, $contact, $mergeTagMap),
                     'attachments_json' => $attachments,
                     'status' => 'queued',
                 ]);
