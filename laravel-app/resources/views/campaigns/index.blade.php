@@ -41,6 +41,6 @@
             </tbody>
         </table>
     </div>
-    <div style="padding:12px 16px;">{{ $campaigns->links() }}</div>
+    <div style="padding:12px 16px;">{{ $campaigns->links('layouts.pagination') }}</div>
 </div>
 @endsection

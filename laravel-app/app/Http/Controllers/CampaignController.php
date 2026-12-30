@@ -16,6 +16,7 @@ use App\Services\EmailDispatcher;
 use App\Services\MergeTagService;
 use App\Services\WhatsAppDispatcher;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class CampaignController extends Controller
 {
@@ -67,94 +68,246 @@ class CampaignController extends Controller
             return back()->withInput()->with('error', 'Selected contact list has no contacts.');
         }
 
+        $recipientField = trim((string) ($data['recipient_field'] ?? '')) ?: ($data['channel'] === 'whatsapp' ? 'Phone' : 'Email');
+        $preparedRows = [];
+        foreach ($contacts as $contact) {
+            $target = trim(MergeTagService::getFieldValue($contact, $recipientField));
+            if ($target === '') {
+                continue;
+            }
+            $preparedRows[] = [
+                'contact' => $contact,
+                'target' => $target,
+            ];
+        }
+        if (empty($preparedRows)) {
+            return back()->withInput()->with('error', "No contacts in \"{$list->name}\" had a value in column \"{$recipientField}\".");
+        }
+
         $attachments = [];
         if ($request->hasFile('attachment')) {
             $file = $request->file('attachment');
+            $allowedExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'doc', 'docx', 'txt', 'csv', 'xlsx'];
             $ext = strtolower($file->getClientOriginalExtension());
+            if (! in_array($ext, $allowedExts, true)) {
+                return back()->withInput()->with('error', 'Attachment file extension is not allowed.');
+            }
             $stored = 'att-'.bin2hex(random_bytes(6)).'.'.$ext;
             $dir = storage_path('app/uploads');
             if (! is_dir($dir)) {
                 mkdir($dir, 0775, true);
             }
+            $serverMime = $file->getMimeType() ?: 'application/octet-stream';
             $file->move($dir, $stored);
             $attachments[] = [
-                'original_name' => $file->getClientOriginalName(),
+                'original_name' => basename($file->getClientOriginalName()),
                 'stored_name' => $stored,
-                'mime_type' => $file->getClientMimeType(),
+                'mime_type' => $serverMime,
                 'size_bytes' => filesize($dir.DIRECTORY_SEPARATOR.$stored),
                 'public_url' => '/uploads/'.$stored,
             ];
         }
 
-        $recipientField = trim((string) ($data['recipient_field'] ?? '')) ?: ($data['channel'] === 'whatsapp' ? 'Phone' : 'Email');
         $status = match ($data['launch_mode']) {
             'draft' => 'draft',
             'schedule' => ! empty($data['scheduled_at']) ? 'scheduled' : 'running',
             default => 'running',
         };
 
-        $campaign = Campaign::create([
-            'name' => $data['name'],
-            'channel' => $data['channel'],
-            'contact_list_id' => $list->id,
-            'contact_list_name' => $list->name,
-            'recipient_field' => $recipientField,
-            'sender_name' => $data['sender_name'] ?: Setting::getValue('company', ['company_name' => 'RelayDesk'])['company_name'],
-            'subject' => $data['subject'] ?? '',
-            'body' => $data['body'],
-            'merge_tag_map' => [],
-            'attachments_json' => $attachments,
-            'interval_count' => (int) ($data['interval_count'] ?? 0),
-            'interval_break_minutes' => (int) ($data['interval_break_minutes'] ?? 0),
-            'min_delay_seconds' => $data['channel'] === 'whatsapp' ? (int) ($data['min_delay_seconds'] ?? 5) : 0,
-            'max_delay_seconds' => $data['channel'] === 'whatsapp' ? max((int) ($data['min_delay_seconds'] ?? 5), (int) ($data['max_delay_seconds'] ?? 30)) : 0,
-            'scheduled_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
-            'status' => $status,
-            'started_at' => $status === 'running' ? now() : null,
-            'next_resume_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
-            'created_by' => $request->user()->id,
-        ]);
+        $defaultSender = Setting::getValue('company', ['company_name' => 'RelayDesk'])['company_name'] ?? 'RelayDesk';
 
-        $createdIds = [];
-        foreach ($contacts as $idx => $contact) {
-            $row = CampaignRecipient::create([
-                'campaign_id' => $campaign->id,
-                'row_number' => $idx + 1,
-                'contact_id' => $contact->id,
-                'recipient' => MergeTagService::getFieldValue($contact, $recipientField),
-                'contact_name' => $contact->name ?: 'Row '.($idx + 1),
-                'rendered_subject' => MergeTagService::render($campaign->subject, $contact),
-                'rendered_body' => MergeTagService::render($campaign->body, $contact),
+        [$campaign, $createdIds] = DB::transaction(function () use ($data, $list, $recipientField, $defaultSender, $attachments, $status, $preparedRows, $request) {
+            $campaign = Campaign::create([
+                'name' => $data['name'],
+                'channel' => $data['channel'],
+                'contact_list_id' => $list->id,
+                'contact_list_name' => $list->name,
+                'recipient_field' => $recipientField,
+                'sender_name' => $data['sender_name'] ?: $defaultSender,
+                'subject' => $data['subject'] ?? '',
+                'body' => $data['body'],
+                'merge_tag_map' => [],
                 'attachments_json' => $attachments,
-                'status' => 'queued',
+                'interval_count' => (int) ($data['interval_count'] ?? 0),
+                'interval_break_minutes' => (int) ($data['interval_break_minutes'] ?? 0),
+                'min_delay_seconds' => $data['channel'] === 'whatsapp' ? (int) ($data['min_delay_seconds'] ?? 5) : 0,
+                'max_delay_seconds' => $data['channel'] === 'whatsapp' ? max((int) ($data['min_delay_seconds'] ?? 5), (int) ($data['max_delay_seconds'] ?? 30)) : 0,
+                'scheduled_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
+                'status' => $status,
+                'started_at' => $status === 'running' ? now() : null,
+                'next_resume_at' => $status === 'scheduled' ? $data['scheduled_at'] : null,
+                'created_by' => $request->user()->id,
             ]);
-            $createdIds[] = $row->id;
-        }
 
+            $ids = [];
+            foreach ($preparedRows as $idx => $entry) {
+                $contact = $entry['contact'];
+                $row = CampaignRecipient::create([
+                    'campaign_id' => $campaign->id,
+                    'row_number' => $idx + 1,
+                    'contact_id' => $contact->id,
+                    'recipient' => $entry['target'],
+                    'contact_name' => $contact->name ?: 'Row '.($idx + 1),
+                    'rendered_subject' => MergeTagService::render($campaign->subject, $contact),
+                    'rendered_body' => MergeTagService::render($campaign->body, $contact),
+                    'attachments_json' => $attachments,
+                    'status' => 'queued',
+                ]);
+                $ids[] = $row->id;
+            }
+            return [$campaign, $ids];
+        });
+
+        $queueWarning = '';
         if ($status === 'running') {
-            $this->dispatchBatchJobs($campaign, $createdIds);
+            $queueWarning = $this->dispatchBatchJobs($campaign, $createdIds);
         }
 
-        ActivityLogger::log('campaign_created', 'campaigns', "Created {$campaign->channel} campaign \"{$campaign->name}\" ({$contacts->count()} rows).", $request->user(), $request, ['campaign_id' => $campaign->id]);
+        $queuedCount = count($createdIds);
+        ActivityLogger::log('campaign_created', 'campaigns', "Created {$campaign->channel} campaign \"{$campaign->name}\" ({$queuedCount} rows).", $request->user(), $request, ['campaign_id' => $campaign->id]);
 
-        return redirect()->route('campaigns.show', $campaign)->with('success', "Campaign created with {$contacts->count()} queued recipients.");
+        $msg = "Campaign created with {$queuedCount} queued recipients.";
+        if ($queueWarning !== '') {
+            $msg .= ' '.$queueWarning;
+        }
+        return redirect()->route('campaigns.show', $campaign)->with('success', $msg);
     }
 
-    private function dispatchBatchJobs(Campaign $campaign, array $recipientIds): void
+    private function dispatchBatchJobs(Campaign $campaign, array $recipientIds): string
     {
-        $cumulativeDelay = 0;
-        $batch = 0;
-        foreach ($recipientIds as $id) {
-            if ($campaign->channel === 'whatsapp') {
-                $cumulativeDelay += random_int(max(1, $campaign->min_delay_seconds), max(1, $campaign->max_delay_seconds));
-            }
-            $batch++;
-            if ($campaign->interval_count > 0 && $campaign->interval_break_minutes > 0 && $batch >= $campaign->interval_count) {
-                $cumulativeDelay += $campaign->interval_break_minutes * 60;
-                $batch = 0;
-            }
-            SendCampaignRecipientJob::dispatch($id)->delay(now()->addSeconds($cumulativeDelay));
+        // Only push queue jobs when a non-sync driver is configured; never crash HTTP 500 if Redis is offline.
+        if (config('queue.default') === 'sync') {
+            return '';
         }
+        try {
+            $cumulativeDelay = 0;
+            $batch = 0;
+            foreach ($recipientIds as $id) {
+                if ($campaign->channel === 'whatsapp') {
+                    $cumulativeDelay += random_int(max(1, $campaign->min_delay_seconds), max(1, $campaign->max_delay_seconds));
+                }
+                $batch++;
+                if ($campaign->interval_count > 0 && $campaign->interval_break_minutes > 0 && $batch >= $campaign->interval_count) {
+                    $cumulativeDelay += $campaign->interval_break_minutes * 60;
+                    $batch = 0;
+                }
+                SendCampaignRecipientJob::dispatch($id)->delay(now()->addSeconds($cumulativeDelay));
+            }
+            return '';
+        } catch (\Throwable) {
+            return 'Background queue driver unavailable — delivery will proceed live via the browser tracker.';
+        }
+    }
+
+    public function tick(Campaign $campaign, WhatsAppDispatcher $wa, EmailDispatcher $email)
+    {
+        $result = $this->processBatchNow($campaign, $wa, $email, 5);
+        return response()->json($result);
+    }
+
+    public function cronProcess(Request $request, WhatsAppDispatcher $wa, EmailDispatcher $email)
+    {
+        $stored = (string) (Setting::getValue('cron', ['token' => ''])['token'] ?? '');
+        $provided = (string) ($request->query('token') ?: $request->header('X-Cron-Token', ''));
+        if ($stored === '' || $provided === '' || ! hash_equals($stored, $provided)) {
+            return response()->json(['error' => 'Unauthorized cron token.'], 403);
+        }
+
+        // Promote scheduled campaigns due right now
+        Campaign::where('status', 'scheduled')
+            ->whereNotNull('scheduled_at')
+            ->where('scheduled_at', '<=', now())
+            ->update(['status' => 'running', 'started_at' => now(), 'next_resume_at' => null]);
+
+        $summary = [];
+        $running = Campaign::where('status', 'running')->orderBy('id')->take(10)->get();
+        foreach ($running as $campaign) {
+            $summary[$campaign->id] = $this->processBatchNow($campaign, $wa, $email, 10);
+        }
+        return response()->json(['ok' => true, 'campaigns' => $summary, 'timestamp' => now()->toIso8601String()]);
+    }
+
+    private function processBatchNow(Campaign $campaign, WhatsAppDispatcher $wa, EmailDispatcher $email, int $limit = 5): array
+    {
+        if ($campaign->status !== 'running') {
+            return [
+                'processed' => 0,
+                'status' => $campaign->status,
+                'remaining' => $campaign->recipients()->whereIn('status', ['queued', 'retrying'])->count(),
+            ];
+        }
+
+        $safeLimit = max(1, min(20, $limit));
+        $rows = $campaign->recipients()
+            ->whereIn('status', ['queued', 'retrying'])
+            ->orderBy('row_number')
+            ->take($safeLimit)
+            ->get();
+
+        $processed = 0;
+        foreach ($rows as $row) {
+            $freshStatus = Campaign::whereKey($campaign->id)->value('status');
+            if ($freshStatus !== 'running') {
+                break;
+            }
+
+            // Atomic claim to prevent double-sending if both cron & browser tick overlap
+            $claimed = CampaignRecipient::where('id', $row->id)
+                ->whereIn('status', ['queued', 'retrying'])
+                ->update(['status' => 'processing', 'attempts' => $row->attempts + 1]);
+            if ($claimed === 0) {
+                continue;
+            }
+
+            if ($campaign->channel === 'whatsapp') {
+                $provider = WhatsAppProvider::where('is_active', true)->first();
+                $res = $provider
+                    ? $wa->send($provider, $row->recipient, $row->rendered_body, $row->attachments_json ?? [])
+                    : ['ok' => false, 'http_code' => 500, 'api_response' => '', 'error_message' => 'No active WhatsApp provider configured.', 'retryable' => false];
+            } else {
+                $provider = EmailProvider::where('is_active', true)->first();
+                $res = $provider
+                    ? $email->send($provider, $row->recipient, $row->rendered_subject, $row->rendered_body, $campaign->sender_name, $row->attachments_json ?? [])
+                    : ['ok' => false, 'http_code' => 500, 'api_response' => '', 'error_message' => 'No active Email provider configured.', 'retryable' => false];
+            }
+
+            $attempts = $row->attempts + 1;
+            if ($res['ok']) {
+                $row->update([
+                    'status' => 'sent',
+                    'http_code' => $res['http_code'],
+                    'api_response' => $res['api_response'],
+                    'error_message' => '',
+                    'sent_at' => now(),
+                ]);
+            } elseif (! empty($res['retryable']) && $attempts < 3) {
+                $row->update([
+                    'status' => 'retrying',
+                    'http_code' => $res['http_code'],
+                    'api_response' => $res['api_response'],
+                    'error_message' => $res['error_message'],
+                ]);
+            } else {
+                $row->update([
+                    'status' => 'failed',
+                    'http_code' => $res['http_code'],
+                    'api_response' => $res['api_response'],
+                    'error_message' => $res['error_message'],
+                ]);
+            }
+            $processed++;
+        }
+
+        $remaining = $campaign->recipients()->whereIn('status', ['queued', 'processing', 'retrying'])->count();
+        if ($remaining === 0 && $campaign->status === 'running') {
+            $campaign->update(['status' => 'completed', 'completed_at' => now(), 'next_resume_at' => null]);
+        }
+
+        return [
+            'processed' => $processed,
+            'status' => $campaign->fresh()->status,
+            'remaining' => $remaining,
+        ];
     }
 
     public function show(Request $request, Campaign $campaign)

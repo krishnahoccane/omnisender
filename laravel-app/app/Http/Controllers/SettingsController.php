@@ -33,7 +33,14 @@ class SettingsController extends Controller
             'failed' => CampaignRecipient::where('status', 'failed')->count(),
         ];
 
-        return view('settings.index', compact('tab', 'company', 'appearance', 'waProvider', 'emailProviders', 'users', 'queueStats'));
+        $cronCfg = Setting::getValue('cron', ['token' => '']);
+        if (empty($cronCfg['token'])) {
+            $cronCfg['token'] = bin2hex(random_bytes(24));
+            Setting::putValue('cron', $cronCfg);
+        }
+        $cronUrl = route('cron.process', ['token' => $cronCfg['token']]);
+
+        return view('settings.index', compact('tab', 'company', 'appearance', 'waProvider', 'emailProviders', 'users', 'queueStats', 'cronUrl'));
     }
 
     public function updateAppearance(Request $request)
@@ -136,8 +143,8 @@ class SettingsController extends Controller
             }
             $existing[$k] = (string) $v;
         }
-        $provider->from_address = (string) ($data['from_address'] ?? '');
-        $provider->from_name = (string) ($data['from_name'] ?? '');
+        $provider->from_address = trim(str_replace(["\r", "\n"], '', (string) ($data['from_address'] ?? '')));
+        $provider->from_name = trim(str_replace(["\r", "\n"], '', (string) ($data['from_name'] ?? '')));
         $provider->delivery_mode = $data['delivery_mode'];
         $provider->setConfigArray($existing);
         $provider->save();
@@ -159,7 +166,8 @@ class SettingsController extends Controller
     public function testEmail(Request $request, EmailProvider $provider, EmailDispatcher $email)
     {
         $data = $request->validate(['to' => 'required|email']);
-        $res = $email->send($provider, $data['to'], "Test Email ({$provider->name})", "<p>Verification email routed via <strong>{$provider->name}</strong>.</p>");
+        $safeName = e($provider->name);
+        $res = $email->send($provider, $data['to'], "Test Email ({$provider->name})", "<p>Verification email routed via <strong>{$safeName}</strong>.</p>");
         ActivityLogger::log('email_test_sent', 'settings', "Sent test email via {$provider->name} to {$data['to']}.", $request->user(), $request);
         return redirect()->route('settings.index', ['tab' => 'email'])->with($res['ok'] ? 'success' : 'error', $res['ok'] ? 'Test email accepted.' : $res['error_message']);
     }
@@ -191,5 +199,12 @@ class SettingsController extends Controller
         $user->delete();
         ActivityLogger::log('user_deleted', 'users', "Deleted user \"{$email}\".", $request->user(), $request);
         return redirect()->route('settings.index', ['tab' => 'team'])->with('success', "Removed {$email}.");
+    }
+
+    public function rotateCronToken(Request $request)
+    {
+        Setting::putValue('cron', ['token' => bin2hex(random_bytes(24))]);
+        ActivityLogger::log('cron_token_rotated', 'settings', 'Rotated secret URL cron webhook token.', $request->user(), $request);
+        return redirect()->route('settings.index', ['tab' => 'system'])->with('success', 'Cron webhook URL token rotated.');
     }
 }

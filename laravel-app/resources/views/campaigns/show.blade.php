@@ -34,6 +34,22 @@
     <div class="panel"><p class="kpi-label">Failed ({{ $pct }}% done)</p><p class="kpi-val err">{{ $counts['failed'] }}</p></div>
 </div>
 
+<div class="panel" style="margin-bottom:18px;">
+    <div class="row-between" style="margin-bottom:8px;">
+        <span class="secondary" style="font-size:12.5px;">
+            @if($campaign->status === 'running')
+                <strong id="runner-status">Processing live batch… keep this tab open (or configure the URL Cron in Settings → System).</strong>
+            @else
+                Delivery progress: <strong>{{ $counts['sent'] + $counts['failed'] }} / {{ $counts['total'] }}</strong> rows processed ({{ $pct }}%)
+            @endif
+        </span>
+        <span class="mono muted" style="font-size:12px;">{{ $pct }}%</span>
+    </div>
+    <div class="progress-track">
+        <div class="progress-fill" style="width:{{ $pct }}%;"></div>
+    </div>
+</div>
+
 <form method="GET" class="panel row" style="margin-bottom:18px;">
     <select name="status" style="width:160px;">
         @foreach(['all' => 'All Statuses', 'queued' => 'Queued', 'processing' => 'Processing', 'retrying' => 'Retrying', 'sent' => 'Sent', 'failed' => 'Failed'] as $val => $lbl)
@@ -58,7 +74,7 @@
                     <td style="text-transform:capitalize;font-weight:500;" class="{{ $r->status === 'sent' ? 'ok' : ($r->status === 'failed' ? 'err' : 'info') }}">{{ $r->status }}</td>
                     <td class="mono">{{ $r->http_code ?? '—' }}</td>
                     <td class="mono">{{ $r->attempts }}</td>
-                    <td style="max-width:300px;font-size:12px;" class="secondary">{{ \Illuminate\Support\Str::limit($r->error_message ?: $r->api_response, 120) ?: '—' }}</td>
+                    <td style="max-width:300px;font-size:12px;" class="secondary">{{ \Illuminate\Support\Str::limit((string) ($r->error_message ?: ($r->api_response ?? '')), 120) ?: '—' }}</td>
                     <td class="text-right">
                         <form method="POST" action="{{ route('campaigns.resend', $r) }}">
                             @csrf
@@ -72,6 +88,47 @@
             </tbody>
         </table>
     </div>
-    <div style="padding:12px 16px;">{{ $recipients->links() }}</div>
+    <div style="padding:12px 16px;">{{ $recipients->links('layouts.pagination') }}</div>
 </div>
+
+@if($campaign->status === 'running')
+<script>
+(function () {
+    const tickUrl = @json(route('campaigns.tick', $campaign));
+    const csrfToken = @json(csrf_token());
+    const statusEl = document.getElementById('runner-status');
+    let stopped = false;
+
+    async function runTick() {
+        if (stopped) return;
+        try {
+            const res = await fetch(tickUrl, {
+                method: 'POST',
+                headers: {
+                    'X-CSRF-TOKEN': csrfToken,
+                    'Accept': 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest'
+                }
+            });
+            if (!res.ok) {
+                if (statusEl) statusEl.textContent = 'Batch request paused (HTTP ' + res.status + '). Refresh to retry.';
+                return;
+            }
+            const data = await res.json();
+            if (data.status !== 'running' || data.remaining === 0 || data.processed > 0) {
+                window.location.reload();
+                return;
+            }
+            setTimeout(runTick, 1200);
+        } catch (err) {
+            if (statusEl) statusEl.textContent = 'Connection interrupted. Retrying…';
+            setTimeout(runTick, 3000);
+        }
+    }
+
+    window.addEventListener('beforeunload', function () { stopped = true; });
+    setTimeout(runTick, 900);
+})();
+</script>
+@endif
 @endsection

@@ -14,7 +14,11 @@ class UploadController extends Controller
             'file' => 'required|file|mimes:jpg,jpeg,png,gif,webp,pdf,doc,docx,txt,csv,xlsx|max:8192',
         ]);
         $file = $request->file('file');
+        $allowedExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'doc', 'docx', 'txt', 'csv', 'xlsx'];
         $ext = strtolower($file->getClientOriginalExtension());
+        if (! in_array($ext, $allowedExts, true)) {
+            return response()->json(['error' => 'File extension is not allowed.'], 422);
+        }
         $stored = 'file-'.bin2hex(random_bytes(6)).'.'.$ext;
         $dir = storage_path('app/uploads');
         if (! is_dir($dir)) {
@@ -24,7 +28,7 @@ class UploadController extends Controller
 
         return response()->json([
             'stored_name' => $stored,
-            'original_name' => $file->getClientOriginalName(),
+            'original_name' => basename($file->getClientOriginalName()),
             'public_url' => '/uploads/'.$stored,
         ]);
     }

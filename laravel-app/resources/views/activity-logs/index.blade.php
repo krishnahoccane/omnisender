@@ -48,6 +48,6 @@
             </tbody>
         </table>
     </div>
-    <div style="padding:12px 16px;">{{ $logs->links() }}</div>
+    <div style="padding:12px 16px;">{{ $logs->links('layouts.pagination') }}</div>
 </div>
 @endsection

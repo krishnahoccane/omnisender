@@ -27,9 +27,12 @@
                 <label>Contact List</label>
                 <select name="contact_list_id" required>
                     @foreach($lists as $list)
-                        <option value="{{ $list->id }}">{{ $list->name }} ({{ $list->contacts_count }})</option>
+                        <option value="{{ $list->id }}" {{ (string) old('contact_list_id') === (string) $list->id ? 'selected' : '' }}>{{ $list->name }} ({{ $list->contacts_count }})</option>
                     @endforeach
                 </select>
+                @if($lists->isEmpty())
+                    <small class="muted" style="font-size:12px;">No lists yet — <a href="{{ route('contacts.index') }}">create a contact list first</a>.</small>
+                @endif
             </div>
             <div class="field">
                 <label>Recipient Column</label>
@@ -70,9 +73,9 @@
             <div class="field">
                 <label>Launch Mode</label>
                 <select name="launch_mode">
-                    <option value="now">Launch Immediately (Queue)</option>
-                    <option value="schedule">Schedule For Later</option>
-                    <option value="draft">Save as Draft</option>
+                    <option value="now" {{ old('launch_mode', 'now') === 'now' ? 'selected' : '' }}>Launch Immediately (Queue)</option>
+                    <option value="schedule" {{ old('launch_mode') === 'schedule' ? 'selected' : '' }}>Schedule For Later</option>
+                    <option value="draft" {{ old('launch_mode') === 'draft' ? 'selected' : '' }}>Save as Draft</option>
                 </select>
             </div>
             <div class="field">

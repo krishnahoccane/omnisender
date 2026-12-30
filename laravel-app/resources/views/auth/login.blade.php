@@ -5,7 +5,8 @@
     $loginStyle = $appearance['login_style'] ?? 'split-screen';
     $name = $company['company_name'] ?? 'RelayDesk';
     $tagline = $company['tagline'] ?? 'Bulk WhatsApp & Email Campaign Platform';
-    $logoUrl = $company['logo_url'] ?? '';
+    $rawLogo = trim((string) ($company['logo_url'] ?? ''));
+    $logoUrl = ($rawLogo !== '' && ((str_starts_with($rawLogo, '/') && ! str_starts_with($rawLogo, '//')) || preg_match('#^https?://#i', $rawLogo))) ? $rawLogo : '';
     $initials = strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', $name) ?: 'RD', 0, 2));
 @endphp
 <!doctype html>

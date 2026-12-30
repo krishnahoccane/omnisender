@@ -20,8 +20,22 @@ class UrlSafetyGuard
             }
             return;
         }
-        $resolved = gethostbynamel($host) ?: [];
-        foreach ($resolved as $ip) {
+        $ips = [];
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $rec) {
+                if (! empty($rec['ip'])) {
+                    $ips[] = $rec['ip'];
+                }
+                if (! empty($rec['ipv6'])) {
+                    $ips[] = $rec['ipv6'];
+                }
+            }
+        }
+        if (empty($ips)) {
+            $ips = @gethostbynamel($host) ?: [];
+        }
+        foreach ($ips as $ip) {
             if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
                 throw new \InvalidArgumentException('Host resolves to a private or reserved network address.');
             }

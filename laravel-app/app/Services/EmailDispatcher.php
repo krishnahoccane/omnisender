@@ -101,15 +101,20 @@ class EmailDispatcher
 
     private function sendSmtp(array $cfg, string $fromAddr, string $fromName, string $to, string $subject, string $html, array $files): array
     {
+        $enc = strtolower((string) ($cfg['encryption'] ?? 'tls'));
+        $port = (int) ($cfg['port'] ?? 587);
+        $scheme = $enc === 'ssl' ? 'smtps' : 'smtp';
+
         Config::set('mail.mailers.dynamic_smtp', [
             'transport' => 'smtp',
+            'scheme' => $scheme,
             'host' => $cfg['host'] ?? '',
-            'port' => (int) ($cfg['port'] ?? 587),
-            'encryption' => ($cfg['encryption'] ?? 'tls') === 'none' ? null : ($cfg['encryption'] ?? 'tls'),
-            'username' => $cfg['username'] ?? null,
-            'password' => $cfg['password'] ?? null,
+            'port' => $port,
+            'username' => ($cfg['username'] ?? '') !== '' ? $cfg['username'] : null,
+            'password' => ($cfg['password'] ?? '') !== '' ? $cfg['password'] : null,
             'timeout' => 20,
         ]);
+        Mail::purge('dynamic_smtp');
 
         Mail::mailer('dynamic_smtp')->html($html, function ($message) use ($fromAddr, $fromName, $to, $subject, $files) {
             $message->from($fromAddr, $fromName)->to($to)->subject($subject);
@@ -123,7 +128,11 @@ class EmailDispatcher
 
     private function sendMicrosoftGraph(array $cfg, string $to, string $subject, string $html, array $files): array
     {
-        $tenantId = trim($cfg['tenant_id'] ?? '');
+        $tenantId = trim((string) ($cfg['tenant_id'] ?? ''));
+        $senderEmail = trim((string) ($cfg['sender_email'] ?? ''));
+        if ($tenantId === '' || $senderEmail === '') {
+            return ['ok' => false, 'http_code' => 400, 'api_response' => '', 'error_message' => 'Microsoft Graph tenant_id and sender_email are required.', 'retryable' => false];
+        }
         $tokenRes = Http::asForm()->timeout(15)->post("https://login.microsoftonline.com/{$tenantId}/oauth2/v2.0/token", [
             'client_id' => $cfg['client_id'] ?? '',
             'client_secret' => $cfg['client_secret'] ?? '',
@@ -133,8 +142,11 @@ class EmailDispatcher
         if (! $tokenRes->successful()) {
             return $this->formatHttpResult($tokenRes);
         }
-        $accessToken = $tokenRes->json('access_token');
-        $sender = rawurlencode($cfg['sender_email'] ?? '');
+        $accessToken = (string) ($tokenRes->json('access_token') ?? '');
+        if ($accessToken === '') {
+            return ['ok' => false, 'http_code' => 502, 'api_response' => '', 'error_message' => 'Microsoft Graph returned an empty access token.', 'retryable' => true];
+        }
+        $sender = rawurlencode($senderEmail);
 
         $atts = array_map(fn ($f) => [
             '@odata.type' => '#microsoft.graph.fileAttachment',
@@ -143,13 +155,17 @@ class EmailDispatcher
             'contentBytes' => base64_encode($f['content']),
         ], $files);
 
+        $message = [
+            'subject' => $subject,
+            'body' => ['contentType' => 'HTML', 'content' => $html],
+            'toRecipients' => [['emailAddress' => ['address' => $to]]],
+        ];
+        if (! empty($atts)) {
+            $message['attachments'] = $atts;
+        }
+
         $res = Http::withToken($accessToken)->timeout(25)->post("https://graph.microsoft.com/v1.0/users/{$sender}/sendMail", [
-            'message' => [
-                'subject' => $subject,
-                'body' => ['contentType' => 'HTML', 'content' => $html],
-                'toRecipients' => [['emailAddress' => ['address' => $to]]],
-                'attachments' => $atts,
-            ],
+            'message' => $message,
             'saveToSentItems' => true,
         ]);
 
@@ -159,7 +175,7 @@ class EmailDispatcher
     private function sendMailgun(array $cfg, string $fromAddr, string $fromName, string $to, string $subject, string $html, array $files): array
     {
         $base = ($cfg['region'] ?? 'us') === 'eu' ? 'https://api.eu.mailgun.net' : 'https://api.mailgun.net';
-        $domain = trim($cfg['domain'] ?? '');
+        $domain = trim((string) ($cfg['domain'] ?? ''));
         $req = Http::withBasicAuth('api', $cfg['api_key'] ?? '')->timeout(25)->asMultipart();
         foreach ($files as $f) {
             $req = $req->attach('attachment', $f['content'], $f['name']);
@@ -196,11 +212,20 @@ class EmailDispatcher
                 ],
             ]);
         } else {
+            $cleanFrom = str_replace(["\r", "\n"], '', $fromAddr);
+            $cleanName = str_replace(["\r", "\n", '"'], '', $fromName);
+            $cleanTo = str_replace(["\r", "\n"], '', $to);
+            $cleanSubj = '=?UTF-8?B?'.base64_encode(str_replace(["\r", "\n"], '', $subject)).'?=';
+            $encodedFrom = $cleanName !== '' ? '=?UTF-8?B?'.base64_encode($cleanName)."?= <{$cleanFrom}>" : $cleanFrom;
+
             $boundary = '=_RelayDesk_'.bin2hex(random_bytes(8));
-            $raw = "From: \"{$fromName}\" <{$fromAddr}>\r\nTo: {$to}\r\nSubject: {$subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{$boundary}\"\r\n\r\n";
-            $raw .= "--{$boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{$html}\r\n";
+            $raw = "From: {$encodedFrom}\r\nTo: <{$cleanTo}>\r\nSubject: {$cleanSubj}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{$boundary}\"\r\n\r\n";
+            $raw .= "--{$boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+            $raw .= chunk_split(base64_encode($html))."\r\n";
             foreach ($files as $f) {
-                $raw .= "--{$boundary}\r\nContent-Type: {$f['mime']}; name=\"{$f['name']}\"\r\nContent-Disposition: attachment; filename=\"{$f['name']}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+                $safeName = str_replace(["\r", "\n", '"'], '', (string) $f['name']);
+                $safeMime = preg_replace('/[^a-zA-Z0-9.+\/\-]/', '', (string) $f['mime']) ?: 'application/octet-stream';
+                $raw .= "--{$boundary}\r\nContent-Type: {$safeMime}; name=\"{$safeName}\"\r\nContent-Disposition: attachment; filename=\"{$safeName}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
                 $raw .= chunk_split(base64_encode($f['content']));
             }
             $raw .= "--{$boundary}--\r\n";

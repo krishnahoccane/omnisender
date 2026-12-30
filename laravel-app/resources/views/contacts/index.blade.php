@@ -106,7 +106,7 @@
                     </table>
                 </div>
                 @if(method_exists($contacts, 'links'))
-                    <div style="padding:12px 16px;">{{ $contacts->links() }}</div>
+                    <div style="padding:12px 16px;">{{ $contacts->links('layouts.pagination') }}</div>
                 @endif
             </div>
         @else

@@ -177,15 +177,17 @@ class InstallController extends Controller
             'test_email' => 'required|email',
         ]);
         try {
+            $enc = strtolower((string) ($data['encryption'] ?? 'tls'));
             Config::set('mail.mailers.install_test', [
                 'transport' => 'smtp',
+                'scheme' => $enc === 'ssl' ? 'smtps' : 'smtp',
                 'host' => $data['host'],
                 'port' => (int) $data['port'],
-                'encryption' => ($data['encryption'] ?? 'tls') === 'none' ? null : $data['encryption'],
-                'username' => $data['username'] ?? null,
-                'password' => $data['password'] ?? null,
+                'username' => ($data['username'] ?? '') !== '' ? $data['username'] : null,
+                'password' => ($data['password'] ?? '') !== '' ? $data['password'] : null,
                 'timeout' => 10,
             ]);
+            Mail::purge('install_test');
             Mail::mailer('install_test')->raw('SMTP verification succeeded during RelayDesk installation.', function ($m) use ($data) {
                 $m->from($data['from_address'], $data['from_name'] ?? 'RelayDesk')->to($data['test_email'])->subject('SMTP Verification Test');
             });

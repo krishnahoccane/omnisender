@@ -87,37 +87,39 @@ class ContactController extends Controller
             fclose($stream);
             return back()->with('error', 'CSV header row is missing.');
         }
-        $headers = array_map(fn ($h) => trim((string) $h), $headers);
+        $headers = array_map(fn ($h) => trim((string) preg_replace('/^\xEF\xBB\xBF/', '', (string) $h)), $headers);
         $columns = array_values(array_unique(array_merge($list->columns ?? [], array_filter($headers))));
 
         $imported = 0;
-        while (($row = fgetcsv($stream)) !== false) {
-            $name = $phone = $email = $company = $city = '';
-            $custom = [];
-            foreach ($headers as $idx => $header) {
-                $val = trim((string) ($row[$idx] ?? ''));
-                $low = strtolower($header);
-                if (in_array($low, ['name', 'full name', 'fullname'], true)) $name = $val;
-                elseif (in_array($low, ['phone', 'mobile', 'whatsapp', 'number'], true)) $phone = $val;
-                elseif (in_array($low, ['email', 'email address'], true)) $email = $val;
-                elseif (in_array($low, ['company', 'organization'], true)) $company = $val;
-                elseif (in_array($low, ['city', 'location'], true)) $city = $val;
-                elseif ($header !== '') $custom[$header] = $val;
+        \Illuminate\Support\Facades\DB::transaction(function () use ($stream, $headers, $list, &$imported) {
+            while (($row = fgetcsv($stream)) !== false) {
+                $name = $phone = $email = $company = $city = '';
+                $custom = [];
+                foreach ($headers as $idx => $header) {
+                    $val = trim((string) ($row[$idx] ?? ''));
+                    $low = strtolower($header);
+                    if (in_array($low, ['name', 'full name', 'fullname'], true)) $name = $val;
+                    elseif (in_array($low, ['phone', 'mobile', 'whatsapp', 'number'], true)) $phone = $val;
+                    elseif (in_array($low, ['email', 'email address'], true)) $email = $val;
+                    elseif (in_array($low, ['company', 'organization'], true)) $company = $val;
+                    elseif (in_array($low, ['city', 'location'], true)) $city = $val;
+                    elseif ($header !== '') $custom[$header] = $val;
+                }
+                if ($name === '' && $phone === '' && $email === '') {
+                    continue;
+                }
+                Contact::create([
+                    'contact_list_id' => $list->id,
+                    'name' => $name,
+                    'phone' => $phone,
+                    'email' => $email,
+                    'company' => $company,
+                    'city' => $city,
+                    'custom_fields' => $custom,
+                ]);
+                $imported++;
             }
-            if ($name === '' && $phone === '' && $email === '') {
-                continue;
-            }
-            Contact::create([
-                'contact_list_id' => $list->id,
-                'name' => $name,
-                'phone' => $phone,
-                'email' => $email,
-                'company' => $company,
-                'city' => $city,
-                'custom_fields' => $custom,
-            ]);
-            $imported++;
-        }
+        });
         fclose($stream);
 
         $list->update(['columns' => $columns]);

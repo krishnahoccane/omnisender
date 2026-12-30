@@ -85,15 +85,17 @@
             </form>
         </div>
 
-        <div class="panel">
-            <h3 style="margin:0 0 10px;font-size:14px;">Send Test Message</h3>
-            <form method="POST" action="{{ route('settings.whatsapp.test', $waProvider) }}" class="grid grid-3">
-                @csrf
-                <input type="text" name="to" placeholder="+919820001234" required>
-                <input type="text" name="message" placeholder="Test message">
-                <button type="submit" class="btn btn-secondary">Send Test</button>
-            </form>
-        </div>
+        @if(auth()->user()->isSuperAdmin())
+            <div class="panel">
+                <h3 style="margin:0 0 10px;font-size:14px;">Send Test Message</h3>
+                <form method="POST" action="{{ route('settings.whatsapp.test', $waProvider) }}" class="grid grid-3">
+                    @csrf
+                    <input type="text" name="to" placeholder="+919820001234" required>
+                    <input type="text" name="message" placeholder="Test message">
+                    <button type="submit" class="btn btn-secondary">Send Test</button>
+                </form>
+            </div>
+        @endif
     </div>
 @elseif($tab === 'email')
     <div class="stack">
@@ -191,11 +193,29 @@
         </div>
     </div>
 @elseif($tab === 'system' && auth()->user()->isSuperAdmin())
-    <div class="grid grid-4">
-        <div class="panel"><p class="kpi-label">PHP Runtime</p><p class="kpi-val" style="font-size:18px;">{{ PHP_VERSION }}</p></div>
-        <div class="panel"><p class="kpi-label">Laravel</p><p class="kpi-val" style="font-size:18px;">{{ app()->version() }}</p></div>
-        <div class="panel"><p class="kpi-label">Queue Connection</p><p class="kpi-val" style="font-size:18px;">{{ config('queue.default') }}</p></div>
-        <div class="panel"><p class="kpi-label">Sent / Failed</p><p class="kpi-val" style="font-size:18px;">{{ $queueStats['sent'] }} / {{ $queueStats['failed'] }}</p></div>
+    <div class="stack">
+        <div class="grid grid-4">
+            <div class="panel"><p class="kpi-label">PHP Runtime</p><p class="kpi-val" style="font-size:18px;">{{ PHP_VERSION }}</p></div>
+            <div class="panel"><p class="kpi-label">Laravel</p><p class="kpi-val" style="font-size:18px;">{{ app()->version() }}</p></div>
+            <div class="panel"><p class="kpi-label">Queue Connection</p><p class="kpi-val" style="font-size:18px;">{{ config('queue.default') }}</p></div>
+            <div class="panel"><p class="kpi-label">Sent / Failed</p><p class="kpi-val" style="font-size:18px;">{{ $queueStats['sent'] }} / {{ $queueStats['failed'] }}</p></div>
+        </div>
+        <div class="panel stack">
+            <div>
+                <h2 style="margin:0 0 6px;font-size:16px;">Zero-CLI Unattended Sending (URL Cron)</h2>
+                <p class="secondary" style="margin:0;font-size:13px;">Running campaigns automatically process in the browser while you keep the campaign tracker tab open. For unattended or scheduled campaigns without SSH/CLI, point Hostinger Cron Jobs (or any uptime/URL cron service) to hit this secret URL every 1–5 minutes:</p>
+            </div>
+            <div class="row">
+                <input type="text" id="cron-url-input" class="mono" value="{{ $cronUrl }}" readonly style="flex:1;min-width:260px;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="const el=document.getElementById('cron-url-input');el.select();navigator.clipboard?.writeText(el.value);this.textContent='Copied';setTimeout(()=>this.textContent='Copy URL',1800);">Copy URL</button>
+            </div>
+            <div>
+                <form method="POST" action="{{ route('settings.cron.rotate') }}" onsubmit="return confirm('Rotate the cron secret token? Existing cron jobs using the old URL will stop working.')">
+                    @csrf
+                    <button type="submit" class="btn btn-danger btn-sm">Rotate Secret Token</button>
+                </form>
+            </div>
+        </div>
     </div>
 @endif
 @endsection

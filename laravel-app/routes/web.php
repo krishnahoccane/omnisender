@@ -28,6 +28,9 @@ Route::prefix('install')->middleware('not_installed')->group(function () {
     Route::post('/finish', [InstallController::class, 'finish'])->name('install.finish');
 });
 
+// Optional unattended URL cron webhook (secret token auth, no CLI/SSH required)
+Route::match(['GET', 'POST'], '/cron/process', [CampaignController::class, 'cronProcess'])->name('cron.process');
+
 // --- Application routes (require completed installation) ---
 Route::middleware('installed')->group(function () {
     Route::get('/login', [AuthController::class, 'showLogin'])->name('login');
@@ -46,11 +49,12 @@ Route::middleware('installed')->group(function () {
         Route::post('/contact-lists/{list}/import-csv', [ContactController::class, 'importCsv'])->name('contacts.import');
         Route::delete('/contacts/{contact}', [ContactController::class, 'destroyContact'])->name('contacts.destroy');
 
-        // Campaigns & Queue Tracker
+        // Campaigns & Queue Tracker (works both with CLI queue:work and zero-CLI browser/URL-cron batches)
         Route::get('/campaigns', [CampaignController::class, 'index'])->name('campaigns.index');
         Route::get('/campaigns/create', [CampaignController::class, 'create'])->name('campaigns.create');
         Route::post('/campaigns', [CampaignController::class, 'store'])->name('campaigns.store');
         Route::get('/campaigns/{campaign}', [CampaignController::class, 'show'])->name('campaigns.show');
+        Route::post('/campaigns/{campaign}/tick', [CampaignController::class, 'tick'])->name('campaigns.tick');
         Route::delete('/campaigns/{campaign}', [CampaignController::class, 'destroy'])->name('campaigns.destroy');
         Route::get('/campaigns/{campaign}/export-csv', [CampaignController::class, 'exportCsv'])->name('campaigns.export');
         Route::post('/campaigns/{campaign}/start', [CampaignController::class, 'start'])->name('campaigns.start');
@@ -78,6 +82,7 @@ Route::middleware('installed')->group(function () {
             Route::post('/settings/email/{provider}/test', [SettingsController::class, 'testEmail'])->name('settings.email.test');
             Route::post('/settings/users', [SettingsController::class, 'storeUser'])->name('settings.users.store');
             Route::delete('/settings/users/{user}', [SettingsController::class, 'destroyUser'])->name('settings.users.destroy');
+            Route::post('/settings/cron/rotate', [SettingsController::class, 'rotateCronToken'])->name('settings.cron.rotate');
         });
     });
 });
